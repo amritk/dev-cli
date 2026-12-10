@@ -7,18 +7,19 @@
     "type": "git",
     "url": "git+https://github.com/amritk/dev-cli.git"
   },
+  "bugs": {
+    "url": "https://github.com/amritk/dev-cli/issues"
+  },
+  "homepage": "https://github.com/amritk/dev-cli",
   "type": "module",
   "bin": {
     "scalargalaxy": "./dist/esm/bin.js"
   },
-  "main": "./dist/cjs/index.js",
-  "module": "./dist/esm/index.js",
+  "main": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/esm/index.d.ts",
-      "import": "./dist/esm/index.js",
-      "require": "./dist/cjs/index.js",
       "default": "./dist/esm/index.js"
     },
     "./package.json": "./package.json"
@@ -44,17 +45,18 @@
     "./man/scalargalaxy-authentication-create-token.1",
     "./man/scalargalaxy-authentication-list-me.1",
     "./man/scalargalaxy-environments.1",
-    "./man/scalargalaxy-completion.1"
+    "./man/scalargalaxy-completion.1",
+    "./man/scalargalaxy-upgrade.1",
+    "./man/scalargalaxy-uninstall.1"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node scripts/finalize-build.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.cjs.json --noEmit"
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && node scripts/finalize-build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "ansis": "^4.3.0",
     "commander": "^14.0.3",
-    "yaml": "^2.9.0",
-    "standardwebhooks": "^1.0.0"
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
     "@types/node": "^20.17.0",
