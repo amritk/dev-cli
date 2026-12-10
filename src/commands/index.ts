@@ -1163,7 +1163,7 @@ export const getProgram = (): Command =>
   createProgram({
     SDK,
     binaryName: 'scalargalaxy',
-    version: '0.2.0', // x-release-please-version
+    version: '0.5.0-beta', // x-release-please-version
     description: 'CLI for Scalar Galaxy',
     defaultFormat: 'auto',
     defaultErrorFormat: 'auto',
@@ -1183,4 +1183,4 @@ export const getProgram = (): Command =>
 
 /** Runs the daily update check. Called by `run()` only, so building the program makes no request. */
 export const checkForUpdates = (argv: readonly string[]): void =>
-  notifyIfOutdated('scalargalaxy', '0.2.0', argv); // x-release-please-version
+  notifyIfOutdated('scalargalaxy', '0.5.0-beta', argv); // x-release-please-version
