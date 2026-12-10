@@ -6,7 +6,8 @@ import { uuid4 } from './internal/utils/uuid';
 import { validatePositiveInteger, isAbsoluteURL, safeJSON, isEmptyObj } from './internal/utils/values';
 import { sleep } from './internal/utils/sleep';
 import { castToError, isAbortError } from './internal/errors';
-import { getPlatformHeaders } from './internal/detect-platform';
+import { MAX_ERROR_BODY_BYTES, holdDeadline, readBodyText } from './internal/utils/body';
+import { getPlatformHeaders, isRunningInBrowser } from './internal/detect-platform';
 import * as Shims from './internal/shims';
 import * as Opts from './internal/request-options';
 import { readEnv } from './internal/utils/env';
@@ -15,6 +16,9 @@ import {
   formatRequestDetails,
   loggerFor,
   parseLogLevel,
+  redactErrorBody,
+  redactHeaders,
+  redactQuery,
   redactUrl,
   type LogLevel,
   type Logger,
@@ -30,8 +34,10 @@ import { VERSION } from './version';
 import {
   Planets,
   type Planet,
+  type PlanetParam,
   type PaginatedResource,
   type Satellite,
+  type SatelliteParam,
   type PlanetListResponse,
   type PlanetUploadImageResponse,
   type PlanetListParams,
@@ -47,6 +53,7 @@ import {
 import {
   Authentication,
   type User,
+  type UserParam,
   type Token,
   type AuthenticationCreateUserParams,
   type AuthenticationCreateTokenParams,
@@ -119,7 +126,7 @@ export interface ClientOptions {
   /**
    * Override the default base URL for the API, e.g., "https://api.example.com/v2/"
    *
-   * Defaults to process.env["SCALAR_BW0_GP_BASE_URL"].
+   * Defaults to process.env["SCALAR_BW0GP_BASE_URL"].
    */
   baseURL?: string | null | undefined;
 
@@ -144,6 +151,19 @@ export interface ClientOptions {
    * Specify a custom `fetch` function implementation.
    *
    * If not provided, we expect that `fetch` is defined globally.
+   *
+   * The client passes `redirect: 'manual'` and follows redirects itself, dropping credentials when
+   * a redirect leaves the API's origin. A custom `fetch` must honor that option: one that follows
+   * redirects on its own would re-send API keys and cookies to whatever host a redirect names, and
+   * a response it reports as `redirected` is refused for that reason. Every hop of a redirect goes
+   * through this function, so a wrapper that adds a credential itself must add it only for the
+   * API's own origin. A request whose `fetchOptions` set `redirect: 'manual'` gets its 3xx answer
+   * back unfollowed, so a caller can read a signed URL from `Location`; `'error'` is kept too.
+   *
+   * In a browser or a browser worker, which hide a manual redirect's target, a request whose only
+   * credentials are ones the browser itself keeps on the origin (`Authorization`, cookies) is sent
+   * with `redirect: 'follow'`. A request carrying an API key header is not, so a redirect it meets
+   * fails with an `APIConnectionError` rather than handing that key to another host.
    */
   fetch?: Fetch | undefined;
 
@@ -174,7 +194,7 @@ export interface ClientOptions {
   /**
    * Set the log level.
    *
-   * Defaults to process.env["SCALAR_BW0_GP_LOG"] or 'warn' if it isn't set.
+   * Defaults to process.env["SCALAR_BW0GP_LOG"] or 'warn' if it isn't set.
    */
   logLevel?: LogLevel | undefined;
 
@@ -208,7 +228,11 @@ export class ScalarGalaxy {
   logger: Logger;
   logLevel: LogLevel | undefined;
   fetchOptions: MergedRequestInit | undefined;
-  private fetch: Fetch;
+  /**
+   * The `fetch` implementation every request is sent through: the `fetch` client option, or the
+   * platform default. A replacement must honor the same contract as that option.
+   */
+  fetch: Fetch;
   #encoder: Opts.RequestEncoder;
   protected idempotencyHeader?: string;
   private _baseURLOverridden: boolean;
@@ -226,9 +250,9 @@ export class ScalarGalaxy {
    * @param {string | AuthTokenProvider | null | undefined} [opts.apiKeyCookie=process.env["API_KEY_COOKIE"] ?? null]
    * @param {string | AuthTokenProvider | null | undefined} [opts.oAuth2=process.env["O_AUTH2"] ?? null]
    * @param {string | AuthTokenProvider | null | undefined} [opts.openIDConnect=process.env["OPEN_ID_CONNECT"] ?? null]
-   * @param {string | null | undefined} [opts.webhookSecret=process.env["SCALAR_BW0_GP_WEBHOOK_SECRET"] ?? null]
+   * @param {string | null | undefined} [opts.webhookSecret=process.env["SCALAR_BW0GP_WEBHOOK_SECRET"] ?? null]
    * @param {Environment} [opts.environment=production] - Specifies the environment URL to use for the API.
-   * @param {string} [opts.baseURL=process.env["SCALAR_BW0_GP_BASE_URL"] ?? https://galaxy.scalar.com] - Override the default base URL for the API.
+   * @param {string} [opts.baseURL=process.env["SCALAR_BW0GP_BASE_URL"] ?? https://galaxy.scalar.com] - Override the default base URL for the API.
    * @param {number} [opts.timeout=1 minute] - The maximum amount of time (in milliseconds) the client will wait for a response before timing out.
    * @param {MergedRequestInit} [opts.fetchOptions] - Additional `RequestInit` options to be passed to `fetch` calls.
    * @param {Fetch} [opts.fetch] - Specify a custom `fetch` function implementation.
@@ -237,7 +261,7 @@ export class ScalarGalaxy {
    * @param {Record<string, string | undefined>} opts.defaultQuery - Default query parameters to include with every request to the API.
    */
   constructor({
-    baseURL = readEnv('SCALAR_BW0_GP_BASE_URL'),
+    baseURL = readEnv('SCALAR_BW0GP_BASE_URL'),
     bearerAuth = readEnv('BEARER_AUTH') ?? null,
     basicAuthUsername = readEnv('BASIC_AUTH_USERNAME') ?? null,
     basicAuthPassword = readEnv('BASIC_AUTH_PASSWORD') ?? null,
@@ -246,7 +270,7 @@ export class ScalarGalaxy {
     apiKeyCookie = readEnv('API_KEY_COOKIE') ?? null,
     oAuth2 = readEnv('O_AUTH2') ?? null,
     openIDConnect = readEnv('OPEN_ID_CONNECT') ?? null,
-    webhookSecret = readEnv('SCALAR_BW0_GP_WEBHOOK_SECRET') ?? null,
+    webhookSecret = readEnv('SCALAR_BW0GP_WEBHOOK_SECRET') ?? null,
     ...opts
   }: ClientOptions = {}) {
     const options: ClientOptions = {
@@ -266,7 +290,7 @@ export class ScalarGalaxy {
     const baseURLOverridden = baseURL !== null && baseURL !== undefined && baseURL !== '';
     if (baseURLOverridden && options.environment)
       throw new Errors.ScalarGalaxyError(
-        'Ambiguous URL; The `baseURL` option (or SCALAR_BW0_GP_BASE_URL env var) and the `environment` option are given. If you want to use the environment you must pass baseURL: null',
+        'Ambiguous URL; The `baseURL` option (or SCALAR_BW0GP_BASE_URL env var) and the `environment` option are given. If you want to use the environment you must pass baseURL: null',
       );
     const defaultBaseURL = environments[environment];
     this.baseURL = options.baseURL || defaultBaseURL;
@@ -277,14 +301,14 @@ export class ScalarGalaxy {
     this.logLevel = defaultLogLevel;
     this.logLevel =
       parseLogLevel(options.logLevel, 'ClientOptions.logLevel', this) ??
-      parseLogLevel(readEnv('SCALAR_BW0_GP_LOG'), 'process.env["SCALAR_BW0_GP_LOG"]', this) ??
+      parseLogLevel(readEnv('SCALAR_BW0GP_LOG'), 'process.env["SCALAR_BW0GP_LOG"]', this) ??
       defaultLogLevel;
     this.fetchOptions = options.fetchOptions;
     this.maxRetries = options.maxRetries ?? 2;
     this.fetch = options.fetch ?? Shims.getDefaultFetch();
     this.#encoder = Opts.FallbackEncoder;
 
-    const customHeadersEnv = readEnv('SCALAR_BW0_GP_CUSTOM_HEADERS');
+    const customHeadersEnv = readEnv('SCALAR_BW0GP_CUSTOM_HEADERS');
     if (customHeadersEnv) {
       const parsed: Record<string, string> = {};
       for (const line of customHeadersEnv.split('\n')) {
@@ -351,6 +375,25 @@ export class ScalarGalaxy {
   #baseURLOverridden(): boolean {
     // A named environment selects a default URL; only explicit overrides should bypass per-request defaults.
     return this._baseURLOverridden || this.baseURL !== this._defaultBaseURL;
+  }
+
+  /**
+   * The client as `JSON.stringify` sees it: every credential masked, and the resource accessors,
+   * which point back at the client, left out.
+   */
+  toJSON(): Record<string, unknown> {
+    const view: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(this)) {
+      if (typeof value === 'object' && value !== null && (value as { _client?: unknown })._client === this)
+        continue;
+      view[key] = redactClientField(key, value);
+    }
+    return view;
+  }
+
+  /** What `console.log` and `util.inspect` print for the client: the masked view `toJSON` builds. */
+  [Symbol.for('nodejs.util.inspect.custom')](): Record<string, unknown> {
+    return this.toJSON();
   }
 
   protected defaultQuery(): Record<string, string | undefined> | undefined {
@@ -473,11 +516,21 @@ export class ScalarGalaxy {
 
     await this.prepareOptions(options);
 
-    const { req, url, timeout } = await this.buildRequest(options, {
+    const { req, url, timeout, omittedHeaders } = await this.buildRequest(options, {
       retryCount: maxRetries - retriesRemaining,
     });
+    // A streamed body (a file stream) is drained by this attempt, so it is not retried.
+    if (isOneShotBody(req.body)) retriesRemaining = 0;
 
     await this.prepareRequest(req, { url, options });
+    // Checked on the headers as they will be sent, so a credential `prepareRequest` added counts;
+    // `omittedHeaders` are the names a header source set to `null` that no later source set again.
+    this.validateAuth(
+      url,
+      req.headers instanceof Headers ? req.headers : new Headers(req.headers),
+      options,
+      omittedHeaders,
+    );
 
     /** Not an API request ID, just for correlating local log entries. */
     const requestLogID = 'log_' + ((Math.random() * (1 << 24)) | 0).toString(16).padStart(6, '0');
@@ -500,12 +553,28 @@ export class ScalarGalaxy {
     }
 
     const controller = new AbortController();
-    const response = await this.fetchWithTimeout(url, req, timeout, controller).catch(castToError);
+    // The deadline stays armed until the body is read, not just until headers arrive, so a server
+    // that answers quickly and then trickles its body is still cut off at `timeout`.
+    const { release: releaseDeadline, unref: unrefDeadline } = this.#armDeadline(
+      req.signal,
+      timeout,
+      controller,
+    );
+    // A subclass's own `fetchWithTimeout` sends the request; the deadline above still covers the body.
+    const viaOverride = this.fetchWithTimeout !== ScalarGalaxy.prototype.fetchWithTimeout;
+    const response = await (viaOverride
+      ? Promise.resolve().then(() => this.fetchWithTimeout(url, req, timeout, controller))
+      : this.#fetchFollowingRedirects(url, req, controller)
+    ).catch(castToError);
     const headersTime = Date.now();
 
     if (response instanceof globalThis.Error) {
+      releaseDeadline();
+      // A redirect the SDK refused to follow fails the same way on every attempt, so it is not retried.
+      if (isRefusedRedirect(response)) throw response;
       const retryMessage = `retrying, ${retriesRemaining} attempts remaining`;
-      if (options.signal?.aborted) {
+      // The signal the request was sent with, so an aborted `fetchOptions.signal` reads as a cancel too.
+      if (req.signal?.aborted) {
         throw new Errors.APIUserAbortError();
       }
       // detect native connection timeout errors
@@ -528,7 +597,7 @@ export class ScalarGalaxy {
             message: response.message,
           }),
         );
-        return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID);
+        return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, req.signal);
       }
       loggerFor(this).info(
         `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - error; no more retries left`,
@@ -558,6 +627,7 @@ export class ScalarGalaxy {
         const retryMessage = `retrying, ${retriesRemaining} attempts remaining`;
 
         // We don't need the body of this response.
+        releaseDeadline();
         await Shims.CancelReadableStream(response.body);
         loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
         loggerFor(this).debug(
@@ -574,6 +644,7 @@ export class ScalarGalaxy {
           options,
           retriesRemaining,
           retryOfRequestLogID ?? requestLogID,
+          req.signal,
           response.headers,
         );
       }
@@ -582,9 +653,14 @@ export class ScalarGalaxy {
 
       loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
 
-      const errText = await response.text().catch((err: any) => castToError(err).message);
+      // Only the first 64 KiB of an error body is read: enough for any message, and a hostile or
+      // broken server cannot make the client buffer more. The read still runs under the deadline.
+      const errText = await readBodyText(response, MAX_ERROR_BODY_BYTES, 'truncate').catch(
+        (err: any) => castToError(err).message,
+      );
+      releaseDeadline();
       const errJSON = safeJSON(errText) as any;
-      const errMessage = errJSON ? undefined : errText;
+      const errMessage = errJSON ? undefined : redactErrorBody(errText, MAX_ERROR_BODY_BYTES);
 
       loggerFor(this).debug(
         `[${requestLogID}] response error (${retryMessage})`,
@@ -614,31 +690,97 @@ export class ScalarGalaxy {
       }),
     );
 
+    // A streamed or binary body is the caller's to read at its own pace, so the deadline ends with
+    // the headers there; a buffered body keeps it until `defaultParseResponse` has read it.
+    if (options.stream || options.__binaryResponse) releaseDeadline();
+    else {
+      // Unreferenced so a response nobody parses (a call never awaited) cannot hold the process
+      // open until the deadline; a body being read keeps it alive through its own socket.
+      unrefDeadline();
+      holdDeadline(controller, releaseDeadline);
+    }
+
     return { response, options, controller, requestLogID, retryOfRequestLogID, startTime };
   }
 
+  /**
+   * Sends one request with a deadline on its response headers, following redirects as the client
+   * does.
+   *
+   * Override it in a subclass to wrap every HTTP request this client sends to its API, retries included;
+   * call `super.fetchWithTimeout` to send, which keeps the client's redirect handling. When a redirect
+   * leaves the origin that drops the client's own credential headers, but a header an override adds
+   * goes on to the redirect target, so a secret belongs in a client option rather than added here.
+   * A client that does not override it skips this method and sends directly.
+   *
+   * The SDK's own deadline aborts `controller` and stays armed until a buffered body is read, so it
+   * cuts off an override that sends through `super` or passes `controller.signal` on; a larger `ms`
+   * passed to `super` cannot extend it, so set the `timeout` option instead.
+   */
   async fetchWithTimeout(
     url: RequestInfo,
     init: RequestInit | undefined,
     ms: number,
     controller: AbortController,
   ): Promise<Response> {
-    const { signal, method, ...options } = init || {};
+    const deadline = this.#armDeadline(init?.signal, ms, controller);
+    try {
+      return await this.#fetchFollowingRedirects(url, init, controller);
+    } finally {
+      deadline.release();
+    }
+  }
+
+  /**
+   * Starts the request deadline on `controller` and forwards the caller's abort signal to it.
+   *
+   * `release` disarms the deadline. `unref` stops it alone from keeping a Node process alive, for
+   * the stretch where it waits on a body nobody may ever read.
+   */
+  #armDeadline(
+    signal: RequestInit['signal'],
+    ms: number,
+    controller: AbortController,
+  ): { release: () => void; unref: () => void } {
     const abort = this._makeAbort(controller);
     if (signal?.aborted) abort();
     else if (signal) signal.addEventListener('abort', abort, { once: true });
 
     const timeout = setTimeout(abort, ms);
+    return {
+      release: () => clearTimeout(timeout),
+      unref: () => (timeout as { unref?: () => void } | undefined)?.unref?.(),
+    };
+  }
 
-    const isReadableBody =
-      ((globalThis as any).ReadableStream && options.body instanceof (globalThis as any).ReadableStream) ||
-      (typeof options.body === 'object' && options.body !== null && Symbol.asyncIterator in options.body);
+  /**
+   * Sends one request, following its redirects here rather than in `fetch`.
+   *
+   * Platform `fetch` strips only `Authorization` when a redirect leaves the origin, so it would hand
+   * a header API key, cookies and a 307 body to whatever host the API names. Following here, where
+   * the client knows which headers carry credentials, keeps them on the API's own origin.
+   */
+  async #fetchFollowingRedirects(
+    url: RequestInfo,
+    init: RequestInit | undefined,
+    controller: AbortController,
+  ): Promise<Response> {
+    const { signal, method, ...options } = init || {};
+    const isReadableBody = isOneShotBody(options.body);
+    const request = typeof url === 'string' || url instanceof URL ? undefined : url;
+    const carriesUnguardedCredential = [...new Headers(options.headers ?? request?.headers).keys()].some(
+      (name) => CREDENTIAL_HEADERS.includes(name) && !BROWSER_GUARDED_HEADERS.includes(name),
+    );
+    const browserFollows = hidesRedirectTargets() && !carriesUnguardedCredential;
+    const callerRedirect =
+      options.redirect === 'error' || options.redirect === 'manual' ? options.redirect : undefined;
 
     const fetchOptions: RequestInit = {
       signal: controller.signal as any,
       ...(isReadableBody ? { duplex: 'half' } : {}),
       method: 'GET',
       ...options,
+      redirect: callerRedirect ?? (browserFollows ? 'follow' : 'manual'),
     };
     if (method) {
       // Custom methods like 'patch' need to be uppercased
@@ -646,11 +788,97 @@ export class ScalarGalaxy {
       fetchOptions.method = method.toUpperCase();
     }
 
-    try {
-      // use undefined this binding; fetch errors if bound to something else in browsers and edge runtimes / workers
-      return await this.fetch.call(undefined, url, fetchOptions);
-    } finally {
-      clearTimeout(timeout);
+    // use undefined this binding; fetch errors if bound to something else in browsers and edge runtimes / workers
+    let response = await this.fetch.call(undefined, url, fetchOptions);
+    let current = request ? request.url : String(url);
+    let hop: RequestInit = {
+      ...fetchOptions,
+      headers: new Headers(fetchOptions.headers ?? request?.headers),
+    };
+    // Once a hop leaves the origin, credentials stay dropped for the rest of the chain, even if a
+    // later hop comes back: the foreign host chose where that hop goes.
+    let leftOrigin = false;
+    for (let redirects = 0; ; redirects++) {
+      if (callerRedirect) return response;
+      if (hop.redirect === 'manual' && response.redirected) {
+        throw refuseRedirect(
+          "The fetch implementation followed a redirect itself although the client asked it not to, so its response was not used. A custom fetch must honor redirect: 'manual'.",
+        );
+      }
+      if (response.type === 'opaqueredirect') {
+        // Browsers answer a manual redirect with an opaque response that hides its target, so there
+        // is nothing safe to follow; it is refused rather than mistaken for the API's answer.
+        throw refuseRedirect(
+          carriesUnguardedCredential
+            ? 'The server answered with a redirect, which this request does not follow: the platform hides the target from the SDK, and the request carries an API key header that could reach another host. Call the redirect target directly, or send the request from a server.'
+            : 'The server answered with a redirect whose target this platform hides from the SDK, so it was not followed. Call the redirect target directly, or send the request from a server.',
+        );
+      }
+      const location = REDIRECT_STATUSES.includes(response.status)
+        ? response.headers.get('location')?.trim()
+        : undefined;
+      if (!location) return response;
+      await Shims.CancelReadableStream(response.body);
+      if (redirects >= MAX_REDIRECTS) throw refuseRedirect(`Maximum redirects exceeded (${MAX_REDIRECTS}).`);
+
+      const from = new URL(current);
+      let target: URL;
+      try {
+        target = new URL(location, from);
+      } catch {
+        throw refuseRedirect('The server redirected to a URL that cannot be parsed.');
+      }
+      if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+        throw refuseRedirect(`Refusing to follow a redirect to a ${target.protocol} URL.`);
+      }
+      if (from.protocol === 'https:' && target.protocol === 'http:') {
+        throw refuseRedirect('Refusing to follow a redirect from https to http.');
+      }
+
+      const headers = new Headers(hop.headers);
+      let nextMethod = hop.method ?? 'GET';
+      let body = hop.body ?? request?.body ?? undefined;
+      // A 303 (but for HEAD), and a 301 or 302 answering a POST, re-ask with a bodiless GET, as
+      // browsers do. Every other redirect repeats the request, so its body has to be sent again.
+      if (
+        (response.status === 303 && nextMethod !== 'HEAD') ||
+        ((response.status === 301 || response.status === 302) && nextMethod === 'POST')
+      ) {
+        nextMethod = 'GET';
+        body = undefined;
+        for (const name of [...headers.keys()]) if (name.startsWith('content-')) headers.delete(name);
+      } else if (body != null && isOneShotBody(body)) {
+        throw refuseRedirect(
+          `Refusing to follow a ${response.status} redirect: the request body was a stream, which cannot be sent again.`,
+        );
+      }
+
+      if (target.origin !== from.origin) leftOrigin = true;
+      if (leftOrigin) {
+        for (const name of CREDENTIAL_HEADERS) headers.delete(name);
+      } else {
+        // A `Location` the server spelled does not repeat our query credentials, so a same-origin
+        // hop carries them over; appended rather than set so the target's own query keeps its bytes.
+        for (const name of CREDENTIAL_QUERY) {
+          const value = from.searchParams.get(name);
+          if (value === null || target.searchParams.has(name)) continue;
+          target.search =
+            (target.search ? target.search + '&' : '?') +
+            encodeURIComponent(name) +
+            '=' +
+            encodeURIComponent(value);
+        }
+      }
+
+      hop = { ...hop, method: nextMethod, headers };
+      if (body == null) {
+        delete hop.body;
+        delete (hop as { duplex?: unknown }).duplex;
+      } else {
+        hop.body = body;
+      }
+      current = target.href;
+      response = await this.fetch.call(undefined, current, hop);
     }
   }
 
@@ -681,6 +909,7 @@ export class ScalarGalaxy {
     options: FinalRequestOptions,
     retriesRemaining: number,
     requestLogID: string,
+    signal: RequestInit['signal'],
     responseHeaders?: Headers | undefined,
   ): Promise<APIResponseProps> {
     let timeoutMillis: number | undefined;
@@ -720,7 +949,11 @@ export class ScalarGalaxy {
       const maxRetries = options.maxRetries ?? this.maxRetries;
       timeoutMillis = this.calculateDefaultRetryTimeoutMillis(retriesRemaining, maxRetries);
     }
-    await sleep(timeoutMillis);
+    // Cancelling during the backoff ends the call now, rather than after the delay and one more request.
+    await sleep(timeoutMillis, signal);
+    if (signal?.aborted) {
+      throw new Errors.APIUserAbortError();
+    }
 
     return this.makeRequest(options, retriesRemaining - 1, requestLogID);
   }
@@ -743,7 +976,12 @@ export class ScalarGalaxy {
   async buildRequest(
     inputOptions: FinalRequestOptions,
     { retryCount = 0 }: { retryCount?: number } = {},
-  ): Promise<{ req: FinalizedRequestInit; url: string; timeout: number }> {
+  ): Promise<{
+    req: FinalizedRequestInit;
+    url: string;
+    timeout: number;
+    omittedHeaders?: ReadonlySet<string>;
+  }> {
     const options = { ...inputOptions };
     const { method, path, query, defaultBaseURL } = options;
 
@@ -754,31 +992,33 @@ export class ScalarGalaxy {
     );
     if ('timeout' in options) validatePositiveInteger('timeout', options.timeout);
     options.timeout = options.timeout ?? this.timeout;
+    // A `Response` body (an `Uploadable`) is read into a `Blob` once, so every platform can upload it
+    // and a retry can send it again.
+    if (Shims.isFetchResponse(options.body)) {
+      const signal = requestCallSignal(this.fetchOptions, options);
+      const deadline = options.timeout;
+      inputOptions.body = options.body = await readResponseBody(options.body, deadline, signal);
+    }
     const { bodyHeaders, body } = this.buildBody({ options });
     // Headers read the caller's own options, not the copy defaulted above: `X-Scalar-Timeout`
     // reports an explicit per-request timeout, and the idempotency key written back here has to
     // land where the retry can see it.
-    const reqHeaders = await this.buildHeaders({
-      options: inputOptions,
-      method,
-      bodyHeaders,
-      retryCount,
-      url,
-    });
+    const reqHeaders = await this.buildHeaders({ options: inputOptions, method, bodyHeaders, retryCount });
 
     const req: FinalizedRequestInit = {
       method,
-      headers: reqHeaders,
-      ...(options.signal && { signal: options.signal }),
+      headers: reqHeaders.values,
       ...((globalThis as any).ReadableStream &&
         body instanceof (globalThis as any).ReadableStream && { duplex: 'half' }),
       // `buildBody` already collapses no-body into `undefined`; here we only need to drop that
       // sentinel. A truthiness spread would also strip an intentional empty-string body.
       ...(body !== undefined && { body }),
       ...((this.fetchOptions as any) ?? {}),
+      // The call's own signal beats the client's `fetchOptions.signal`; the call's `fetchOptions` beats both.
+      ...(options.signal && { signal: options.signal }),
       ...((options.fetchOptions as any) ?? {}),
     };
-    return { req, url, timeout: options.timeout };
+    return { req, url, timeout: options.timeout, omittedHeaders: reqHeaders.nulls };
   }
 
   private async buildHeaders({
@@ -786,18 +1026,16 @@ export class ScalarGalaxy {
     method,
     bodyHeaders,
     retryCount,
-    url,
   }: {
     options: FinalRequestOptions;
     method: HTTPMethod;
     bodyHeaders: HeadersLike;
     retryCount: number;
-    url: string;
-  }): Promise<Headers> {
+  }): Promise<NullableHeaders> {
     let idempotencyHeaders: HeadersLike = {};
-    if (this.idempotencyHeader && method !== 'get') {
-      if (!options.idempotencyKey) options.idempotencyKey = this.defaultIdempotencyKey();
-      idempotencyHeaders[this.idempotencyHeader] = options.idempotencyKey;
+    if (this.idempotencyHeader) {
+      if (!options.idempotencyKey && method !== 'get') options.idempotencyKey = this.defaultIdempotencyKey();
+      if (options.idempotencyKey) idempotencyHeaders[this.idempotencyHeader] = options.idempotencyKey;
     }
 
     const headers = buildHeaders([
@@ -816,13 +1054,24 @@ export class ScalarGalaxy {
     ]);
     appendAuthCookies(headers.values, await this.authCookiesAsync());
 
-    this.validateAuth(url, headers.values, options);
+    // Last, so a subclass sees the headers as they leave here.
+    await this.validateHeaders(headers);
 
-    return headers.values;
+    return headers;
   }
 
+  /**
+   * Runs once for every HTTP request built from the client's headers, at the end of header building,
+   * with the headers it will be sent with: `values` holds them and `nulls` the names the call removed
+   * with a `null`. It runs before the SDK checks the credential, which waits for `prepareRequest`.
+   * Throwing, or rejecting from an `async` override, which is awaited, rejects the request before it
+   * is sent. Does nothing unless a subclass overrides it.
+   * `fetchOptions.headers` and `prepareRequest` are applied afterwards, so the hook does not see them.
+   */
+  protected validateHeaders({ values, nulls }: NullableHeaders): void {}
+
   private _makeAbort(controller: AbortController) {
-    // note: we can't just inline this method inside `fetchWithTimeout()` because then the closure
+    // note: we can't just inline this method inside `#armDeadline()` because then the closure
     //       would capture all request options, and cause a memory leak.
     return () => controller.abort();
   }
@@ -881,11 +1130,25 @@ export class ScalarGalaxy {
     }
   }
 
-  protected validateAuth(url: string, headers: Headers, options: FinalRequestOptions): void {
+  /**
+   * Refuses a request that carries none of the credentials the API requires, before it is sent, with
+   * an `AuthenticationError`. Runs after `prepareRequest`, on the headers the request is sent with, so
+   * a credential a subclass adds there counts. A credential header set to `null` in the client's
+   * `defaultHeaders`, the call's `headers` or by `prepareOptions` is explicitly omitted and not
+   * refused either: `omitted` holds those names, lowercased, minus any a later source set again.
+   * Called without `omitted`, as by an override passing three arguments to `super`, the call's own
+   * `headers` decide which are omitted.
+   */
+  protected validateAuth(
+    url: string,
+    headers: Headers,
+    options: FinalRequestOptions,
+    omitted?: ReadonlySet<string>,
+  ): void {
     if (headers.has('Authorization')) return;
-    if (headerExplicitlyOmitted(options.headers, 'Authorization')) return;
+    if ((omitted ?? buildHeaders([options.headers]).nulls).has('authorization')) return;
     if (headers.has('X-API-Key')) return;
-    if (headerExplicitlyOmitted(options.headers, 'X-API-Key')) return;
+    if ((omitted ?? buildHeaders([options.headers]).nulls).has('x-api-key')) return;
     if (new URL(url).searchParams.has('api_key')) return;
     if (cookieHeaderHas(headers.get('Cookie'), 'api_key')) return;
     throw new Errors.AuthenticationError(
@@ -992,7 +1255,7 @@ export class ScalarGalaxy {
     optionName: string,
     value: string | AuthTokenProvider | null | undefined,
   ): Promise<string | undefined> {
-    if (value == null) return undefined;
+    if (value == null || value === '') return undefined;
     const token = typeof value === 'function' ? await value() : value;
     if (!token)
       throw new Errors.ScalarGalaxyError(`Expected '${optionName}' to resolve to a non-empty string.`);
@@ -1003,7 +1266,7 @@ export class ScalarGalaxy {
     optionName: string,
     value: string | AuthTokenProvider | null | undefined,
   ): string | undefined {
-    if (value == null) return undefined;
+    if (value == null || value === '') return undefined;
     const token = typeof value === 'function' ? value() : value;
     if (typeof token !== 'string' || !token)
       throw new Errors.ScalarGalaxyError(`Expected '${optionName}' to resolve to a non-empty string.`);
@@ -1045,8 +1308,10 @@ export declare namespace ScalarGalaxy {
   export {
     Planets as Planets,
     type Planet as Planet,
+    type PlanetParam as PlanetParam,
     type PaginatedResource as PaginatedResource,
     type Satellite as Satellite,
+    type SatelliteParam as SatelliteParam,
     type PlanetListResponse as PlanetListResponse,
     type PlanetUploadImageResponse as PlanetUploadImageResponse,
     type PlanetListParams as PlanetListParams,
@@ -1064,6 +1329,7 @@ export declare namespace ScalarGalaxy {
   export {
     Authentication as Authentication,
     type User as User,
+    type UserParam as UserParam,
     type Token as Token,
     type AuthenticationCreateUserParams as AuthenticationCreateUserParams,
     type AuthenticationCreateTokenParams as AuthenticationCreateTokenParams,
@@ -1075,12 +1341,6 @@ export declare namespace ScalarGalaxy {
     type ParsedWebhookEvent as ParsedWebhookEvent,
   };
 }
-
-const headerExplicitlyOmitted = (source: HeadersLike | undefined, name: string): boolean => {
-  if (!source || Array.isArray(source) || source instanceof Headers) return false;
-  const target = name.toLowerCase();
-  return Object.entries(source).some(([key, value]) => key.toLowerCase() === target && value === null);
-};
 
 const appendAuthCookies = (headers: Headers, cookies: Record<string, string>): void => {
   for (const [name, value] of Object.entries(cookies)) {
@@ -1096,3 +1356,163 @@ const cookieHeaderHas = (value: string | null, name: string): boolean => {
   const target = encodeURIComponent(name) + '=';
   return value.split(';').some((cookie) => cookie.trim().startsWith(target));
 };
+
+/** Client fields holding a secret, masked whenever the client is printed or serialized. */
+const SECRET_CLIENT_FIELDS: readonly string[] = [
+  'bearerAuth',
+  'basicAuthUsername',
+  'basicAuthPassword',
+  'apiKeyHeader',
+  'apiKeyQuery',
+  'apiKeyCookie',
+  'oAuth2',
+  'openIDConnect',
+  'webhookSecret',
+];
+
+/**
+ * One field of the client (or of its stored options) as a printed client shows it. Credentials are
+ * masked outright; header bags go through the log redaction, which knows every header this SDK
+ * authenticates with; a base URL loses any userinfo or query credential it carries, and a default
+ * query its credential values.
+ */
+const redactClientField = (key: string, value: unknown): unknown => {
+  if (value === null || value === undefined) return value;
+  if (SECRET_CLIENT_FIELDS.includes(key)) return '***';
+  if (key === 'baseURL' && typeof value === 'string') return redactUrl(value);
+  if (key === 'defaultHeaders') {
+    if (value instanceof Headers) return redactHeaders(value);
+    if (typeof value !== 'object' || Array.isArray(value)) return '***';
+    const redactValue = (name: string, field: unknown): unknown => {
+      if (typeof field === 'string') return redactHeaders({ [name]: field })[name];
+      if (Array.isArray(field)) return field.map((entry) => redactValue(name, entry));
+      return field === null || field === undefined ? field : '***';
+    };
+    return Object.fromEntries(Object.entries(value).map(([name, field]) => [name, redactValue(name, field)]));
+  }
+  if (typeof value !== 'object') return value;
+  if (key === 'defaultQuery' && !Array.isArray(value)) return redactQuery(value);
+  if (key === 'fetchOptions') {
+    const { headers: _headers, ...rest } = value as Record<string, unknown>;
+    return _headers === undefined ? rest : { ...rest, headers: '***' };
+  }
+  if (key === '_options') {
+    return Object.fromEntries(
+      Object.entries(value).map(([name, field]) => [name, redactClientField(name, field)]),
+    );
+  }
+  return value;
+};
+
+/** Statuses the client follows when they carry a `Location`; any other 3xx is the server's answer. */
+const REDIRECT_STATUSES: readonly number[] = [301, 302, 303, 307, 308];
+
+/** The most redirects one request follows, the same cap the platform `fetch` uses. */
+const MAX_REDIRECTS = 20;
+
+/**
+ * Headers that carry a credential: the platform's own and every header this API's security schemes
+ * place. A redirect that leaves the origin drops each of them, wherever it was set.
+ */
+const CREDENTIAL_HEADERS: readonly string[] = ['authorization', 'cookie', 'proxy-authorization', 'x-api-key'];
+
+/** Query parameters this API's security schemes place, carried only to a same-origin redirect target. */
+const CREDENTIAL_QUERY: readonly string[] = ['api_key'];
+
+/**
+ * Credential headers a browser keeps on the origin itself: it drops `Authorization` from a
+ * cross-origin redirect and never lets script set the other two.
+ */
+const BROWSER_GUARDED_HEADERS: readonly string[] = ['authorization', 'cookie', 'proxy-authorization'];
+
+/**
+ * Whether this runtime's fetch answers a manual redirect opaquely, hiding its target: a browser
+ * page, or a dedicated, shared or service worker in one. A worker scope alone is not enough,
+ * since edge runtimes model theirs on it while returning the real 3xx; a browser user agent is.
+ */
+const hidesRedirectTargets = (): boolean => {
+  if (isRunningInBrowser()) return true;
+  if (typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope === 'undefined') return false;
+  const agent: unknown = (globalThis as any).navigator?.userAgent;
+  return typeof agent === 'string' && agent.startsWith('Mozilla/');
+};
+
+/** Marks the error for a redirect the client refused to follow, which `makeRequest` does not retry. */
+const REFUSED_REDIRECT = Symbol('refusedRedirect');
+
+/** Marks `error` as a redirect refusal, which no retry layer repeats. */
+const markRefusedRedirect = (error: Errors.APIConnectionError): Errors.APIConnectionError => {
+  (error as { [REFUSED_REDIRECT]?: true })[REFUSED_REDIRECT] = true;
+  return error;
+};
+
+/** A connection error for a redirect the client will not follow. */
+const refuseRedirect = (message: string): Errors.APIConnectionError =>
+  markRefusedRedirect(new Errors.APIConnectionError({ message }));
+
+/** Whether `error` is a redirect refusal from {@link refuseRedirect}. */
+const isRefusedRedirect = (error: unknown): boolean =>
+  typeof error === 'object' &&
+  error !== null &&
+  (error as { [REFUSED_REDIRECT]?: true })[REFUSED_REDIRECT] === true;
+
+/**
+ * The abort signal a request is sent with, resolved the way `buildRequest` spreads it: a per-call
+ * `fetchOptions.signal` wins, then the call's `signal`, then the client-wide `fetchOptions.signal`.
+ */
+const requestCallSignal = (
+  clientFetchOptions: MergedRequestInit | undefined,
+  options: FinalRequestOptions,
+): FinalRequestOptions['signal'] => {
+  const perCall = options.fetchOptions as { signal?: FinalRequestOptions['signal'] } | undefined;
+  if (perCall && 'signal' in perCall) return perCall.signal;
+  if (options.signal) return options.signal;
+  return (clientFetchOptions as { signal?: FinalRequestOptions['signal'] } | undefined)?.signal;
+};
+
+/**
+ * Reads a `Response` request body into a `Blob` under the call's timeout and signal, so a source
+ * that stalls mid-body ends the call the way a stalled request would, rather than hanging before
+ * the request is even sent.
+ */
+const readResponseBody = <B>(
+  response: { blob(): Promise<B> },
+  timeoutMillis: number | undefined,
+  signal: FinalRequestOptions['signal'],
+): Promise<B> =>
+  new Promise((resolve, reject) => {
+    // A non-positive or missing timeout means no deadline, as it does for the request itself.
+    const timer =
+      typeof timeoutMillis === 'number' && timeoutMillis > 0 && Number.isFinite(timeoutMillis)
+        ? setTimeout(
+            () => settle(() => reject(markRefusedRedirect(new Errors.APIConnectionTimeoutError()))),
+            timeoutMillis,
+          )
+        : undefined;
+    const settle = (finish: () => void) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      finish();
+    };
+    const onAbort = () => settle(() => reject(new Errors.APIUserAbortError()));
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    response.blob().then(
+      (blob) => settle(() => resolve(blob)),
+      (error: unknown) => settle(() => reject(error)),
+    );
+  });
+
+/**
+ * Whether a request body can be read only once: a stream, or an iterator `buildBody` streams. The
+ * attempt that sends it drains it, so neither a redirect that repeats the request nor a retry can
+ * send it again.
+ */
+const isOneShotBody = (body: unknown): boolean =>
+  !!(
+    ((globalThis as any).ReadableStream && body instanceof (globalThis as any).ReadableStream) ||
+    (typeof body === 'object' &&
+      body !== null &&
+      (Symbol.asyncIterator in body ||
+        (Symbol.iterator in body && 'next' in body && typeof body.next === 'function')))
+  );

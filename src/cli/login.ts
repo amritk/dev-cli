@@ -3,9 +3,9 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createInterface } from 'node:readline';
 import { stderr as processStderr, stdin as processStdin } from 'node:process';
 
+import { redactUrl } from '../sdk/internal/utils/log';
 import {
   type CredentialStoreLocation,
   type HeldProfile,
@@ -20,8 +20,9 @@ import {
   warn,
   writeProfile,
 } from './credentials';
-import { windowsPowerShell } from './keychain';
+import { resolveOnPath, windowsPowerShell } from './keychain';
 import { clip, listRow } from './list';
+import { inputDisabled, promptLine } from './prompt';
 
 /** Which API an OAuth token is for. Mirrors the emitter's `CliOauthTargetDefinition`. */
 export type CliOauthTargetDefinition = {
@@ -335,7 +336,9 @@ export const runLogout = async (auth: CliAuthDefinition, baseUrl: string, all: b
     const outcomes = await Promise.all(
       removed.map(({ key, held }) => {
         const base = profileBase(auth, key);
-        return revokeHeld(auth, base, base, held);
+        // Named by its key when it has no base, which `safeText` prints masked; the `default`
+        // profile has no URL to name and keeps reading "the API".
+        return revokeHeld(auth, base, base || (key === 'default' ? '' : key), held);
       }),
     );
     for (const message of outcomes.flat()) warn(message);
@@ -375,7 +378,11 @@ const profileBase = (auth: CliAuthDefinition, key: string): string => {
     ...(auth.environments ?? []).map((environment) => environment.url),
   ];
   const base = known.find((url) => url && profileKey(url) === key);
-  return base ? withoutCredentials(base) : key;
+  if (base) return withoutCredentials(base);
+  // A key from a base URL `URL` could not parse is that URL's masked text, which does parse (with
+  // `***` as its user name). It is no base to resolve an endpoint against, as the URL it stands for
+  // was not, so a revocation never goes to a URL built from a mask. Such a key keys to something else.
+  return profileKey(key) === key ? key : '';
 };
 
 /** A URL with any `user:password@` removed, or the value unchanged when it does not parse. */
@@ -705,7 +712,7 @@ const captureCredentials = async (
     return { credentials: { [method.clientKey]: value } };
   }
   if (method.kind === 'basic') {
-    const username = await promptLine('Username: ');
+    const username = await promptLoginLine('Username: ');
     if (!username) throw new UsageError('No username entered; nothing was saved.');
     const password = await promptSecret('Password: ');
     if (!password) throw new UsageError('No password entered; nothing was saved.');
@@ -842,7 +849,7 @@ const runTokenGrant = async (
   }
   if (method.grant === 'deviceAuthorization') return deviceAuthorizationFlow(method, baseUrl);
   if (method.grant === 'clientCredentials') {
-    const clientId = method.clientId ?? (await promptLine('Client id: '));
+    const clientId = method.clientId ?? (await promptLoginLine('Client id: '));
     if (!clientId) throw new UsageError('No client id entered; nothing was saved.');
     const clientSecret = await promptSecret('Client secret: ');
     if (!clientSecret) throw new UsageError('No client secret entered; nothing was saved.');
@@ -860,8 +867,8 @@ const runTokenGrant = async (
   // having to be baked into the generated source. It stays optional, unlike there: RFC 6749 lets a
   // client that authenticates some other way leave it out, so a blank answer omits the parameter
   // rather than sending an empty one, and the prompt says which it is.
-  const clientId = method.clientId ?? (await promptLine('Client id (optional): '));
-  const username = await promptLine('Username: ');
+  const clientId = method.clientId ?? (await promptLoginLine('Client id (optional): '));
+  const username = await promptLoginLine('Username: ');
   if (!username) throw new UsageError('No username entered; nothing was saved.');
   const password = await promptSecret('Password: ');
   if (!password) throw new UsageError('No password entered; nothing was saved.');
@@ -969,7 +976,7 @@ const deviceAuthorizationFlow = async (
   // Discovered before the client id is asked for, so a provider that cannot run this grant fails
   // the sign-in before the user has been asked to type anything.
   const endpoints = 'metadataUrl' in method ? await discoverDeviceEndpoints(method, baseUrl) : method;
-  const clientId = method.clientId ?? (await promptLine('Client id: '));
+  const clientId = method.clientId ?? (await promptLoginLine('Client id: '));
   if (!clientId) throw new UsageError('No client id entered; nothing was saved.');
   const device = await requestDeviceAuthorization(endpoints.deviceAuthorizationUrl, baseUrl, {
     client_id: clientId,
@@ -1304,7 +1311,9 @@ const requestDeviceAuthorization = async (
   if (typeof expiresIn !== 'number' || !Number.isFinite(expiresIn) || expiresIn <= 0) {
     throw new Error('The device authorization endpoint returned no usable expiry.');
   }
-  const verificationUrl = requireSecureUrl(verificationUri, baseUrl, 'device verification URL').toString();
+  const verificationUrl = withoutUserinfo(
+    requireSecureUrl(verificationUri, baseUrl, 'device verification URL'),
+  ).toString();
   return {
     deviceCode,
     verificationUrl,
@@ -1535,7 +1544,9 @@ const authorizationCodeFlow = async (
 ): Promise<{ readonly token: TokenResponse; readonly clientId: string | undefined }> => {
   const clientId = method.clientId;
   if (!clientId || !method.authorizationUrl) throw new Error('This flow needs a configured OAuth client id.');
-  const authorizeUrl = requireSecureUrl(method.authorizationUrl, baseUrl, 'authorization endpoint');
+  const authorizeUrl = withoutUserinfo(
+    requireSecureUrl(method.authorizationUrl, baseUrl, 'authorization endpoint'),
+  );
   const verifier = base64Url(randomBytes(32));
   const challenge = base64Url(createHash('sha256').update(verifier).digest());
   const state = base64Url(randomBytes(16));
@@ -1830,7 +1841,8 @@ type HeldRedirect = {
  * caller answers it through `respond` once the rest of the sign-in has succeeded or failed.
  *
  * Anything that is not the redirect — a browser probing `/favicon.ico`, a stray request to the
- * port — is answered 404 and ignored, so it cannot resolve or reject the wait. The `state` is
+ * port — is answered 404 and ignored, so it cannot resolve or reject the wait. A redirect that
+ * repeats a parameter it reads is rejected first (see {@link repeatedRedirectParameter}). The `state` is
  * compared in constant time and rejected on mismatch, which is what ties the redirect back to the
  * request this process started; the `iss` is then held to `issuer` (see {@link redirectIssuerProblem}).
  */
@@ -1885,6 +1897,24 @@ const awaitRedirect = (
         return;
       }
       settled = true;
+      const repeated = repeatedRedirectParameter(params);
+      if (repeated !== undefined) {
+        // Refused like a `state` mismatch, and for the same reason: a request on the registered path
+        // carrying a `code` or an `error` is the provider's redirect, and one that cannot be read
+        // unambiguously is not worth waiting out the timeout for a better one.
+        finish(
+          400,
+          'Sign-in could not be verified',
+          'This page did not match the sign-in your terminal started. Return to your terminal and try again.',
+          false,
+        );
+        reject(
+          new Error(
+            'The browser redirect repeated the ' + repeated + ' parameter, which it may carry only once.',
+          ),
+        );
+        return;
+      }
       if (!sameToken(params.get('state') ?? '', state)) {
         // Ends the sign-in rather than waiting for a better redirect. A request that reaches here is
         // on the registered path and carries a `code` or an `error`, which makes it the provider's
@@ -1950,6 +1980,24 @@ const awaitRedirect = (
     server.on('error', reject);
   });
 
+/** The redirect parameters this handler reads, each of which a provider sends at most once. */
+const SINGLE_REDIRECT_PARAMETERS = ['state', 'code', 'iss', 'error'] as const;
+
+/**
+ * The first parameter the redirect carries more than once, of those the handler reads, or
+ * `undefined` when each appears at most once.
+ *
+ * RFC 6749 §3.1 says request and response parameters must not be included more than once. The
+ * check matters because `URLSearchParams.get` returns the first value and silently drops the rest:
+ * `?state=<good>&state=<other>` would pass the `state` check on a value the provider may never
+ * have meant as the only one, and `?code=a&code=b` would exchange whichever code came first while
+ * anything else that sees the callback URL — a local proxy or logger, browser history, an extension —
+ * may read the other. A redirect that two readers can disagree about is refused before any of it is
+ * trusted.
+ */
+const repeatedRedirectParameter = (params: URLSearchParams): string | undefined =>
+  SINGLE_REDIRECT_PARAMETERS.find((name) => params.getAll(name).length > 1);
+
 /** The issuer a browser redirect is held to, and whether it must name one at all. */
 type RedirectIssuer = { readonly expected: string | undefined; readonly required: boolean };
 
@@ -2014,11 +2062,13 @@ const listen = (server: ReturnType<typeof createServer>, port: number): Promise<
  */
 const openBrowser = (url: string): void => {
   const windows = process.platform === 'win32';
+  // Resolved through the absolute `PATH` entries only, as the keychain helper is, so a relative
+  // entry cannot put a planted opener in front of the real one.
+  const opener = windows ? undefined : resolveOnPath(process.platform === 'darwin' ? 'open' : 'xdg-open');
+  if (!windows && !opener) return;
   const [file, ...args] = windows
     ? [windowsPowerShell(), '-NoProfile', '-NonInteractive', '-Command', '-']
-    : process.platform === 'darwin'
-      ? ['open', url]
-      : ['xdg-open', url];
+    : [opener, url];
   try {
     const child = spawn(file as string, args, {
       stdio: windows ? ['pipe', 'ignore', 'ignore'] : 'ignore',
@@ -2237,16 +2287,40 @@ const sameToken = (received: string, expected: string): boolean => {
 const base64Url = (bytes: Buffer): string => bytes.toString('base64url');
 
 /**
- * Strips anything from a network-supplied string that a terminal would act on.
+ * `url` with its `user:password@` removed, for a link this module prints, or opens in a browser.
+ *
+ * A relative authorization or verification endpoint inherits the base URL's userinfo when resolved
+ * against it, so a `--base-url https://user:secret@host` would otherwise put the password on the
+ * terminal, on the browser's command line and in its history. Removed rather than masked: the link
+ * is one the user opens, so it has to keep working, and the provider never needed the base URL's
+ * credentials.
+ */
+const withoutUserinfo = (url: URL): URL => {
+  url.username = '';
+  url.password = '';
+  return url;
+};
+
+/**
+ * Strips anything from a network-supplied string that a terminal would act on, and masks the
+ * credentials in any URL it holds.
  *
  * An OAuth error message reaches stderr verbatim, and both the redirect query and the token
  * endpoint's response body are written by whoever the document points at, so control characters
  * (escape sequences that reposition the cursor or recolour the line) are removed and the result is
  * capped rather than printed as received.
+ *
+ * Every URL this module prints goes through here (the base URL a sign-in or sign-out names, an
+ * issuer, an endpoint, a provider's error text), so here is where the embedded SDK's printed-URL
+ * redaction runs: a userinfo up to its last `@` and credential query values become `***`. It
+ * runs first: replacing a control character with a space would end a userinfo run early and leave
+ * the rest of a password in the clear, and the cap cuts text that is already masked.
  */
 const safeText = (value: string): string => {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping them is the point.
-  const stripped = value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ').trim();
+  const stripped = redactUrl(value)
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ')
+    .trim();
   return stripped.length > 200 ? stripped.slice(0, 200) + '...' : stripped;
 };
 
@@ -2276,6 +2350,15 @@ export class UsageError extends Error {}
 const NO_TERMINAL =
   'Sign-in needs an interactive terminal. Run it from a terminal, pick a flow that needs no prompt with --flow <name> (see --help), or set the credential through its flag or environment variable instead.';
 
+const NO_INPUT =
+  'Sign-in would prompt, and --no-input turns prompting off. Pick a flow that needs no prompt with --flow <name> (see --help), or set the credential through its flag or environment variable instead.';
+
+/**
+ * Why a sign-in prompt cannot run: `--no-input` when it was passed, since telling a user at a
+ * terminal to run the command from one would send them in a circle, and otherwise no terminal.
+ */
+const promptRefused = (): UsageError => new UsageError(inputDisabled() ? NO_INPUT : NO_TERMINAL);
+
 /** Puts the terminal cursor back, for the picker's own exit paths and for a signal that skips them. */
 const restoreCursor = (): void => {
   processStderr.write('\u001b[?25h');
@@ -2303,8 +2386,8 @@ type Choice = {
  * Drawn on stderr, like every other prompt, so stdout stays machine-readable.
  */
 const promptChoice = async (heading: string, choices: readonly Choice[]): Promise<number> => {
-  if (!processStdin.isTTY || typeof processStdin.setRawMode !== 'function') {
-    throw new UsageError(NO_TERMINAL);
+  if (!processStdin.isTTY || inputDisabled() || typeof processStdin.setRawMode !== 'function') {
+    throw promptRefused();
   }
   return new Promise<number>((resolve, reject) => {
     let active = 0;
@@ -2439,26 +2522,19 @@ const promptChoice = async (heading: string, choices: readonly Choice[]): Promis
   });
 };
 
-/** Reads one visible line from the terminal. Prompts go to stderr so stdout stays machine-readable. */
-const promptLine = (label: string): Promise<string> =>
-  new Promise<string>((resolve, reject) => {
-    if (!processStdin.isTTY) {
-      reject(new UsageError(NO_TERMINAL));
-      return;
-    }
-    const rl = createInterface({ input: processStdin, output: processStderr });
-    let answered = false;
-    // Closing the interface emits 'close' synchronously, so the guard is what keeps the end-of-input
-    // fallback from resolving ahead of the answer that was just typed.
-    rl.on('close', () => {
-      if (!answered) resolve('');
-    });
-    rl.question(label, (answer) => {
-      answered = true;
-      resolve(answer.trim());
-      rl.close();
-    });
-  });
+/**
+ * Reads one visible line for sign-in, through the reader every prompt in the CLI shares.
+ *
+ * Sign-in gates on stdin (and `--no-input`) as its other prompts do, rather than on `canPrompt`,
+ * so a redirected stderr still lets a user type their username. End of input still reads as an empty answer (each caller reports what was not
+ * entered), while Ctrl-C cancels like it does in the picker and the secret prompt.
+ */
+const promptLoginLine = async (label: string): Promise<string> => {
+  if (!processStdin.isTTY || inputDisabled()) throw promptRefused();
+  const answer = await promptLine(label);
+  if (answer === undefined) throw new UsageError('Cancelled.');
+  return answer;
+};
 
 /**
  * Reads one secret from the terminal without echoing it.
@@ -2470,8 +2546,8 @@ const promptLine = (label: string): Promise<string> =>
  */
 const promptSecret = (label: string): Promise<string> =>
   new Promise<string>((resolve, reject) => {
-    if (!processStdin.isTTY || typeof processStdin.setRawMode !== 'function') {
-      reject(new UsageError(NO_TERMINAL));
+    if (!processStdin.isTTY || inputDisabled() || typeof processStdin.setRawMode !== 'function') {
+      reject(promptRefused());
       return;
     }
     processStderr.write(label);
