@@ -212,7 +212,7 @@ detect_target() {
   # The Linux builds link against glibc, so on a musl system (Alpine) the executable would install
   # and then fail to start. Said up front instead.
   if [ "$os" = linux ] && ldd --version 2>&1 | grep -qi musl; then
-    fail "the ${BIN} Linux release is built for glibc and does not run on musl; install the npm package instead"
+    fail "the ${BIN} Linux release is built for glibc and does not run on musl"
   fi
   printf '%s-%s\n' "$os" "$arch"
 }
