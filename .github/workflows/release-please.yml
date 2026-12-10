@@ -108,20 +108,12 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
       - run: npm install
       - run: npm run build
       # The version is owned by release tooling in this repository, never by the SDK generator,
       # so the asset and Homebrew steps read it from package.json at run time.
       - name: Read package version
         run: echo "PKG_VERSION=$(node -p 'require("./package.json").version')" >> "$GITHUB_ENV"
-      # OIDC trusted publishing needs npm >= 11.5; pinned to the major (not `latest`) so a new
-      # npm major raising its Node engine floor cannot break publishes against the pinned Node.
-      # No token is stored: `npm publish` mints a short-lived, provenance-signed credential once
-      # this repository is registered as a trusted publisher for the package.
-      - run: npm install -g npm@11
-      - name: Publish to npm
-        run: node scripts/publish-npm.mjs
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
