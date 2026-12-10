@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0-beta.2](https://github.com/amritk/dev-cli/compare/v0.5.0-beta.1...v0.5.0-beta.2) (2026-12-10)
+
+
+### Chores
+
+* **api:** update SDK repository content ([2cc97ea](https://github.com/amritk/dev-cli/commit/2cc97eadac91213ddaf03153e96e22207f7c47d9))
+* **api:** update SDK repository content ([131a375](https://github.com/amritk/dev-cli/commit/131a375353500c822b464ce239268e3cd315192f))
+* **api:** update SDK repository content ([2698f22](https://github.com/amritk/dev-cli/commit/2698f22c6a4fd496d1cc9b90584fa914eafa32f0))
+
 ## [0.5.0-beta.1](https://github.com/amritk/dev-cli/compare/v0.5.0-beta...v0.5.0-beta.1) (2026-12-10)
 
 
