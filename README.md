@@ -34,7 +34,7 @@ curl -fsSL https://github.com/amritk/dev-cli/releases/latest/download/install.sh
 # Installs into ~/.local/bin and puts it on PATH; set SCALARGALAXY_INSTALL_DIR to choose another directory
 
 # npm (requires Node.js)
-npm install -g scalar-galaxy-cli
+npm install -g @amritk/dev-cli
 
 # Direct download — standalone binary, no Node.js required
 dir="$(mktemp -d)"
