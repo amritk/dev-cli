@@ -35,7 +35,6 @@ import { redactUrl } from '../sdk/internal/utils/log';
  */
 const RELEASE = {
   repo: 'amritk/dev-cli',
-  npmPackage: 'scalar-galaxy-cli',
   windowsArchive: true,
 } as {
   /**

@@ -33,9 +33,6 @@ The full API of this library can be found in [api.md](./api.md).
 curl -fsSL https://github.com/amritk/dev-cli/releases/latest/download/install.sh | bash
 # Installs into ~/.local/bin and puts it on PATH; set SCALARGALAXY_INSTALL_DIR to choose another directory
 
-# npm (requires Node.js)
-npm install -g scalar-galaxy-cli
-
 # Direct download — standalone binary, no Node.js required
 dir="$(mktemp -d)"
 curl -fsSL "https://github.com/amritk/dev-cli/releases/latest/download/scalargalaxy-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz" | tar xz -C "$dir" scalargalaxy man
@@ -188,7 +185,7 @@ scalargalaxy completion pwsh | Out-String | Invoke-Expression
 
 ## Upgrading
 
-`scalargalaxy upgrade` installs the latest release. When scalargalaxy was installed through a package manager — npm — it runs that manager's own upgrade instead of replacing files the manager owns. An install made by the install script is replaced in place, with no `sudo`; running the script again does the same. `scalargalaxy upgrade --check` reports the latest version without installing it, and `scalargalaxy uninstall` says how to remove this installation. scalargalaxy also checks the npm registry for an npm install, and GitHub Releases for a standalone executable for a newer release at most once a day, and mentions it on stderr when one exists. An npm install is compared against `npm_config_registry` (or `NPM_CONFIG_REGISTRY`) when that is set, and registry.npmjs.org otherwise; `.npmrc` is not read, so export one of these to use a mirror. The notice names the global install command of the client that installed it. An `npx`, `bunx` or `pnpm dlx` run has nothing installed to upgrade. The check is skipped entirely when output is redirected, when `CI` is set, and under `sudo`; set `SCALARGALAXY_NO_UPDATE_NOTIFIER` or `NO_UPDATE_NOTIFIER` to turn it off everywhere.
+`scalargalaxy upgrade` installs the latest release. An install made by the install script is replaced in place, with no `sudo`; running the script again does the same. `scalargalaxy upgrade --check` reports the latest version without installing it, and `scalargalaxy uninstall` says how to remove this installation. scalargalaxy also checks GitHub Releases for a newer release at most once a day, and mentions it on stderr when one exists. The check is skipped entirely when output is redirected, when `CI` is set, and under `sudo`; set `SCALARGALAXY_NO_UPDATE_NOTIFIER` or `NO_UPDATE_NOTIFIER` to turn it off everywhere.
 
 ```sh
 scalargalaxy upgrade --check
@@ -265,6 +262,6 @@ Generated clients support request timeouts and retry temporary failures such as 
 
 ## Requirements
 
-- Node.js 20 or newer — for the npm install only; the standalone binaries bundle their own runtime.
+- None — the standalone binaries bundle their own runtime.
 
 Powered by Scalar.

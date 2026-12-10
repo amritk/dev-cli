@@ -5,7 +5,7 @@ description: "Operate the `scalargalaxy` CLI to call Scalar Galaxy API through t
 
 # Scalar Galaxy CLI
 
-`scalargalaxy` is the command-line interface to Scalar Galaxy API, published to npm as `scalar-galaxy-cli`. Run its commands instead of hand-writing HTTP requests to the API.
+`scalargalaxy` is the command-line interface to Scalar Galaxy API. Run its commands instead of hand-writing HTTP requests to the API.
 
 ## Install
 
@@ -13,9 +13,6 @@ description: "Operate the `scalargalaxy` CLI to call Scalar Galaxy API through t
 # Install script — standalone binary for macOS and Linux, no Node.js required
 curl -fsSL https://github.com/amritk/dev-cli/releases/latest/download/install.sh | bash
 # Installs into ~/.local/bin and puts it on PATH; set SCALARGALAXY_INSTALL_DIR to choose another directory
-
-# npm (requires Node.js)
-npm install -g scalar-galaxy-cli
 
 # Direct download — standalone binary, no Node.js required
 dir="$(mktemp -d)"
@@ -72,7 +69,7 @@ Command and flag names are generated from the API description — do not guess t
 
 ## Requirements
 
-- Node.js 20 or newer — for the npm install only; the standalone binaries bundle their own runtime.
+- None — the standalone binaries bundle their own runtime.
 
 ## Reference files
 
