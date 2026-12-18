@@ -34,6 +34,7 @@
     "./man/scalargalaxy.1",
     "./man/scalargalaxy-login.1",
     "./man/scalargalaxy-logout.1",
+    "./man/scalargalaxy-status.1",
     "./man/scalargalaxy-planets-list.1",
     "./man/scalargalaxy-planets-create.1",
     "./man/scalargalaxy-planets-retrieve.1",

@@ -77,7 +77,7 @@ scalargalaxy COMMAND --bearer-auth "$BEARER_AUTH"
 
 ### Signing in
 
-`scalargalaxy login` signs you in and saves the credential for later commands, so it does not have to be passed every time. It asks which sign-in method to use (bearer-auth, basic, api-key-header, api-key-query, api-key-cookie, oauth-client-credentials, oauth-password, open-id-connect); pass `--flow <name>` to pick one without being asked. Signing in is interactive, so a script or CI job passes the credential as a flag or an environment variable instead. It goes into your operating system's credential store — the Keychain on macOS, the system keyring on Linux, Credential Manager on Windows — and falls back to a file in your state directory, readable only by you, when no such store is available. Either way it is filed under the base URL it was captured for, so a credential saved for one host is never sent to another. Set `SCALAR_BW0GP_CREDENTIALS_FILE` to keep that file at another path. To sign in against another base URL, pass `--base-url <url>` or set `SCALAR_BW0GP_BASE_URL`; later commands use that credential whenever they call the same base URL. Both `login` and `logout` act on the environment selected with `--environment <name>` or `SCALAR_BW0GP_ENVIRONMENT`, so sign in to each environment you call. An OAuth access token is refreshed before it expires when the provider issued a refresh token, so a sign-in lasts as long as the provider lets that refresh token live. When a saved credential stops working, requests fail with an `Authentication failed` error that says to run `scalargalaxy login` again.
+`scalargalaxy login` signs you in and saves the credential for later commands, so it does not have to be passed every time. It asks which sign-in method to use (bearer-auth, basic, api-key-header, api-key-query, api-key-cookie, oauth-client-credentials, oauth-password, open-id-connect); pass `--flow <name>` to pick one without being asked. Signing in is interactive, so a script or CI job passes the credential as a flag or an environment variable instead. It goes into your operating system's credential store — the Keychain on macOS, the system keyring on Linux, Credential Manager on Windows — and falls back to a file in your state directory, readable only by you, when no such store is available. Either way it is filed under the base URL it was captured for, so a credential saved for one host is never sent to another. Set `SCALAR_BW0GP_CREDENTIALS_FILE` to keep that file at another path. To sign in against another base URL, pass `--base-url <url>` or set `SCALAR_BW0GP_BASE_URL`; later commands use that credential whenever they call the same base URL. `login`, `logout` and `status` act on the environment selected with `--environment <name>` or `SCALAR_BW0GP_ENVIRONMENT`, so sign in to each environment you call. An OAuth access token is refreshed before it expires when the provider issued a refresh token, so a sign-in lasts as long as the provider lets that refresh token live. When a saved credential stops working, requests fail with an `Authentication failed` error that says to run `scalargalaxy login` again.
 
 ```sh
 scalargalaxy login
@@ -91,6 +91,15 @@ scalargalaxy login --flow bearer-auth
 ```sh
 scalargalaxy logout
 scalargalaxy logout --all
+```
+
+### Checking your sign-in
+
+`scalargalaxy status` shows whether a credential is saved for the base URL a command would call and where it is kept. For an OAuth sign-in it also says when the access token expires and whether it is refreshed automatically. It also names any credential environment variable that is set, since a command reads that first. It never prompts, refreshes a token or sends a request, so a script can run it, and `--format json` prints the answer as data (its `signedIn` field).
+
+```sh
+scalargalaxy status
+scalargalaxy status --format json
 ```
 
 ### Flags and environment variables
@@ -210,7 +219,7 @@ man scalargalaxy-<resource>-<command>
 
 ## Errors
 
-Failed requests print a structured error to standard error and exit with a status that identifies the failure class. The error body carries the API's own `message` plus a stable `code`, the HTTP `status`, the `requestId`, and — where one applies — an actionable `hint`. When the API answered with a JSON error payload, its parsed form is under `body`, so structured details such as an API-specific error code or field errors can be read without parsing `message`. Usage errors (exit `2`) are reported as a plain message instead, since no request was made. Exit statuses: `0` success, `1` `error`, `2` `usage`, `10` `auth-failed`, `11` `not-found`, `12` `rate-limited`, `13` `client-error`, `14` `server-error`, `15` `connection-error`.
+Failed requests print a structured error to standard error and exit with a status that identifies the failure class. The error body carries the API's own `message` plus a stable `code`, the HTTP `status`, the `requestId`, and — where one applies — an actionable `hint`. When the API answered with a JSON error payload, its parsed form is under `body`, so structured details such as an API-specific error code or field errors can be read without parsing `message`. Usage errors (exit `2`) are reported as a plain message instead, since no request was made. A missing argument, an unknown option or command, or a flag value of the wrong type is followed by one line naming the command's `--help`. Exit statuses: `0` success, `1` `error`, `2` `usage`, `10` `auth-failed`, `11` `not-found`, `12` `rate-limited`, `13` `client-error`, `14` `server-error`, `15` `connection-error`.
 
 Documented error statuses: `400`, `401`, `403`, `404`, `409`, `422`.
 
