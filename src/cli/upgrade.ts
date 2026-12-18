@@ -55,11 +55,11 @@ const RELEASE = {
 };
 
 /**
- * Whether this CLI registers `login`/`logout`, fixed at generation time. `uninstall` names `logout` as
- * the way to clear a stored credential, and a CLI with no sign-in has neither the command nor the
- * credential to clear.
+ * Where this CLI registers `logout` (`logout`, or `auth logout` under a group), fixed at generation
+ * time; `null` for a CLI with no sign-in. `uninstall` names it as the way to clear a stored
+ * credential, and a CLI with no sign-in has neither the command nor the credential to clear.
  */
-const HAS_LOGIN: boolean = true;
+const LOGOUT_PATH: string | null = 'logout';
 
 /**
  * Whether the release ships `install.sh`, fixed at generation time. That script can append a PATH line
@@ -75,6 +75,7 @@ const MAN_PAGES: readonly string[] = [
   'scalargalaxy.1',
   'scalargalaxy-login.1',
   'scalargalaxy-logout.1',
+  'scalargalaxy-status.1',
   'scalargalaxy-planets-list.1',
   'scalargalaxy-planets-create.1',
   'scalargalaxy-planets-retrieve.1',
@@ -1902,7 +1903,9 @@ const leftoverState = (binaryName: string, executable: string): string => {
           `  any other ${binaryName}-*.1 page an earlier release installed in ${[...new Set(pages.map((page) => dirname(page)))].join(' or ')} — check each before removing it, as the name may belong to another tool\n`,
         ]
       : []),
-    ...(HAS_LOGIN ? [`  a stored credential, if you signed in — clear it with: ${binaryName} logout\n`] : []),
+    ...(LOGOUT_PATH !== null
+      ? [`  a stored credential, if you signed in — clear it with: ${binaryName} ${LOGOUT_PATH}\n`]
+      : []),
     ...(cache
       ? [`  the update-check cache — remove it with: rm -rf '${dirname(cache).replace(/'/gu, "'\\''")}'\n`]
       : []),

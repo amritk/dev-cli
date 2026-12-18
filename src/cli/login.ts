@@ -15,6 +15,7 @@ import {
   deleteProfile,
   profileKey,
   readProfile,
+  readStore,
   refreshProfile,
   storeDescription,
   warn,
@@ -102,11 +103,13 @@ export type CliAuthMethodDefinition = {
     })
 );
 
-/** Everything `login` and `logout` need. Mirrors the emitter's `CliAuthDefinition`. */
+/** Everything `login`, `logout` and `status` need. Mirrors the emitter's `CliAuthDefinition`. */
 export type CliAuthDefinition = {
   readonly loginPath: readonly string[];
   readonly logoutPath: readonly string[];
+  readonly statusPath: readonly string[];
   readonly loginCommand: string;
+  readonly statusCommand: string;
   readonly storeName: string;
   readonly storeEnv: string;
   readonly baseUrlEnv: string;
@@ -207,7 +210,8 @@ const DEVICE_POLL_FLOOR_MS = 200;
 /** The grant type RFC 8628 registers, sent on each poll and looked for in server metadata. */
 const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 
-const storeLocation = (auth: CliAuthDefinition): CredentialStoreLocation => ({
+/** Where this CLI keeps its credentials; shared with the extension session API, so both read one store. */
+export const storeLocation = (auth: CliAuthDefinition): CredentialStoreLocation => ({
   storeName: auth.storeName,
   storeEnv: auth.storeEnv,
   backend: auth.backend,
@@ -356,6 +360,186 @@ export const runLogout = async (auth: CliAuthDefinition, baseUrl: string, all: b
 };
 
 /**
+ * What a saved sign-in holds for one base URL, read without refreshing or revealing anything.
+ *
+ * Shared by `status` and extension code's `session.status()`, so the two can never disagree about
+ * whether the user is signed in. `credentials` are client option keys; `expiresAt` is the earliest
+ * expiry any stored OAuth token declares, since that is when the session first needs attention.
+ */
+export type SessionStatus = {
+  readonly signedIn: boolean;
+  readonly credentials: readonly string[];
+  readonly expiresAt?: number;
+  /**
+   * Whether every expiring token carries a refresh token and an endpoint to send it to, so expiry
+   * needs no new sign-in. The same test `storedCredentials` applies before it refreshes.
+   */
+  readonly refreshable: boolean;
+  readonly backend: 'keychain' | 'file';
+};
+
+/**
+ * The token endpoint a saved OAuth entry names: `refreshUrl`, or the `tokenUrl` older generated
+ * CLIs stored in its place, so their saved credentials still refresh after an upgrade. `undefined`
+ * when that is not a non-empty string.
+ *
+ * The store is a file anyone can edit, and `readProfile` checks only that an entry is an object. A
+ * non-string here is not harmless: `new URL` stringifies it, so an object or number resolves
+ * against the API's own base URL and `["https://elsewhere"]` becomes that URL, either way a place
+ * the refresh token would be posted that no sign-in chose.
+ */
+const storedTokenEndpoint = (meta: StoredOAuth): string | undefined =>
+  // `??`, not "first string": a present but malformed `refreshUrl` is not replaced by a legacy
+  // `tokenUrl` from the same entry, so a well-formed entry resolves exactly as it always has.
+  storedText(meta.refreshUrl ?? meta.tokenUrl);
+
+/**
+ * A stored field that goes into a request (an endpoint, a token or the client id), or `undefined`
+ * when it is not a non-empty string. A field the type says is a string can still be anything in a
+ * hand-edited store, and none of these is rejected on its way out: `new URL` stringifies an
+ * endpoint, and `writeParams` sends an array element by element and throws on a number or object.
+ */
+const storedText = (value: unknown): string | undefined =>
+  typeof value === 'string' && value !== '' ? value : undefined;
+
+/**
+ * The endpoint a saved OAuth token is refreshed at, or `undefined` when it cannot be: a refresh
+ * token is no use without one, and an entry an extension stored through `session.store` carries
+ * none. The refresh token must be a non-empty string too, for the same reason as the endpoint: it
+ * goes into the refresh request as written.
+ */
+const canRefresh = (meta: StoredOAuth): string | undefined =>
+  storedText(meta.refreshToken) === undefined ? undefined : storedTokenEndpoint(meta);
+
+/** Reads {@link SessionStatus} for `baseUrl`, resolved by the caller exactly as a request resolves it. */
+export const readSessionStatus = (auth: CliAuthDefinition, baseUrl: string): SessionStatus => {
+  const location = storeLocation(auth);
+  const key = profileKey(baseUrl);
+  const profile = readProfile(location, key);
+  // Where the profile is kept is recorded on the store's own entry for it, not on the profile: one
+  // held by the OS keychain is read back without that marker, and would always read as the file.
+  const { profiles } = readStore(location);
+  const entry = Object.prototype.hasOwnProperty.call(profiles, key) ? profiles[key] : undefined;
+  const credentials = Object.keys(profile.credentials ?? {});
+  // The store is parsed without checking the shape beneath a profile (see `storedCredentials`), so an
+  // entry this CLI did not write is skipped rather than read. An expiry past what a `Date` can hold
+  // (a provider's "never" written as a huge `expires_in`) is skipped too: it is finite, but
+  // `toISOString` would throw on it, and a token that outlives the calendar does not expire.
+  const expiring = Object.values(profile.oauth ?? {}).filter(
+    (meta): meta is StoredOAuth =>
+      Boolean(meta) &&
+      typeof meta === 'object' &&
+      typeof meta.expiresAt === 'number' &&
+      !Number.isNaN(new Date(meta.expiresAt).getTime()),
+  );
+  return {
+    signedIn: credentials.length > 0,
+    credentials,
+    ...(expiring.length > 0
+      ? { expiresAt: Math.min(...expiring.map((meta) => meta.expiresAt as number)) }
+      : {}),
+    // `canRefresh` is the test `storedCredentials` applies before it refreshes, so `status` never
+    // promises a refresh the next command would not make.
+    refreshable: expiring.length > 0 && expiring.every((meta) => canRefresh(meta) !== undefined),
+    backend: entry?.backend === 'keychain' ? 'keychain' : 'file',
+  };
+};
+
+/**
+ * What `status` prints in a structured format. Never a secret value: credentials are named by the
+ * flag that would supply each one, and the base URL is masked as every URL the CLI prints is.
+ */
+export type StatusReport = {
+  readonly signedIn: boolean;
+  readonly baseUrl: string;
+  /** The environment the base URL was resolved from, when `--environment` (or its variable) chose one. */
+  readonly environment?: string;
+  /** Flag names (without `--`) of the saved credentials. */
+  readonly credentials: readonly string[];
+  /** Where the saved credential is kept; absent when nothing is saved. */
+  readonly backend?: 'keychain' | 'file';
+  /** ISO 8601 time the earliest saved OAuth token expires, when the provider said. */
+  readonly expiresAt?: string;
+  /** Whether that expiry is handled by a refresh rather than a new sign-in; set with `expiresAt`. */
+  readonly refreshable?: boolean;
+  /**
+   * Credential environment variables set in this shell. A request reads each before the saved
+   * credential for the same option, so a stale saved sign-in can be hiding behind one.
+   */
+  readonly environmentVariables: readonly string[];
+};
+
+/**
+ * Builds what `status` reports for one base URL. `flagNames` maps each client option key to the
+ * flag a user would type for it, which names a credential better than a config identifier does.
+ */
+export const statusReport = (
+  auth: CliAuthDefinition,
+  baseUrl: string,
+  environment: string | undefined,
+  flagNames: Readonly<Record<string, string>>,
+): StatusReport => {
+  const status = readSessionStatus(auth, baseUrl);
+  // Blank counts as unset, as it does for the request path's own read of these variables.
+  const variables = Object.values(auth.envByKey).filter((name) => (process.env[name] ?? '').trim() !== '');
+  return {
+    signedIn: status.signedIn,
+    baseUrl: safeText(withoutCredentials(baseUrl)),
+    ...(environment !== undefined ? { environment } : {}),
+    credentials: status.credentials.map((key) => flagNames[key] ?? key),
+    ...(status.signedIn ? { backend: status.backend } : {}),
+    ...(status.expiresAt !== undefined
+      ? { expiresAt: new Date(status.expiresAt).toISOString(), refreshable: status.refreshable }
+      : {}),
+    environmentVariables: [...new Set(variables)].sort(),
+  };
+};
+
+/**
+ * `status` as a person reads it. `loginCommand` is the sign-in for the environment the report is
+ * about, so the hint signs the user in where the report says they are not.
+ */
+export const statusText = (auth: CliAuthDefinition, report: StatusReport, loginCommand: string): string => {
+  const target =
+    (report.baseUrl || 'the API') +
+    (report.environment !== undefined ? ' (' + safeText(report.environment) + ')' : '');
+  const lines: string[] = [];
+  if (!report.signedIn) {
+    lines.push('Not signed in to ' + target + '. Run `' + loginCommand + '` to sign in.');
+  } else {
+    lines.push('Signed in to ' + target + '.');
+    lines.push(
+      'Saved: ' +
+        report.credentials.map((name) => '--' + safeText(name)).join(', ') +
+        ', in ' +
+        storeDescription(storeLocation(auth), report.backend ?? 'file') +
+        '.',
+    );
+    if (report.expiresAt !== undefined) {
+      const expired = Date.parse(report.expiresAt) <= Date.now();
+      if (report.refreshable) {
+        lines.push(
+          (expired ? 'Access token expired ' : 'Access token expires ') +
+            report.expiresAt +
+            '; the next command refreshes it.',
+        );
+      } else {
+        lines.push(
+          (expired ? 'Expired ' + report.expiresAt + '; run `' : 'Expires ' + report.expiresAt + '; run `') +
+            loginCommand +
+            '` again ' +
+            (expired ? 'to sign in.' : 'after that.'),
+        );
+      }
+    }
+  }
+  for (const name of report.environmentVariables) {
+    lines.push(name + ' is set, and a command uses it before any saved credential.');
+  }
+  return lines.join('\n');
+};
+
+/**
  * The base URL a profile key stands for, for `logout --all`, which knows a profile only by its key.
  *
  * A profile with no stored revocation endpoint falls back to the configured one, resolved against
@@ -383,6 +567,47 @@ const profileBase = (auth: CliAuthDefinition, key: string): string => {
   // `***` as its user name). It is no base to resolve an endpoint against, as the URL it stands for
   // was not, so a revocation never goes to a URL built from a mask. Such a key keys to something else.
   return profileKey(key) === key ? key : '';
+};
+
+/**
+ * The `--base-url` to name in a `login` hint for `raw`, or `undefined` when it does not parse.
+ *
+ * Only what keys a profile is kept: scheme, host, port and path. `profileKey` drops user info, the
+ * query and the fragment, so taking them off here changes nothing about where `login` files the
+ * credential, and they are exactly where a credential sits in a URL (`user:password@`,
+ * `?api_key=`, `#access_token=`), which `redactUrl` masks everywhere else this CLI prints one.
+ * Not the display text `safeText` makes, though: masking and truncating are for reading, and a
+ * hint is pasted, so it must key the profile `status` read (`https://host/v1/@team` has no user
+ * info, yet the masking reads it as some). An unparsable URL is keyed by its masked text, which no
+ * `--base-url` reproduces, so it gets no URL at all rather than one that signs in somewhere else.
+ */
+export const loginHintBaseUrl = (raw: string): string | undefined => {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return undefined;
+  }
+  // Rewritten only when there is something to drop, as `withoutCredentials` is: serializing adds a
+  // trailing slash to a bare origin, and the hint should name the host as the sentence before it does.
+  // A control character forces the rewrite too: the parser percent-encodes it in the key (or, for a
+  // tab or line break, deletes it), while the hint's quoting deletes the rest raw, so only the
+  // serialized form signs in where `status` looked.
+  const plain =
+    !url.username &&
+    !url.password &&
+    !url.search &&
+    !url.hash &&
+    !raw.includes('#') &&
+    !raw.includes('?') &&
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: finding control characters is the point.
+    !/[\u0000-\u001f\u007f-\u009f]/u.test(raw);
+  if (plain) return raw;
+  url.username = '';
+  url.password = '';
+  url.search = '';
+  url.hash = '';
+  return url.toString();
 };
 
 /** A URL with any `user:password@` removed, or the value unchanged when it does not parse. */
@@ -489,13 +714,18 @@ const revokeProfile = async (
   for (const [clientKey, meta] of Object.entries(profile.oauth ?? {})) {
     // Same guard as `storedCredentials`: the store is parsed without checking the shape beneath.
     if (!meta || typeof meta !== 'object') continue;
-    const endpoint = meta.revocationUrl ?? fallbackRevocation(auth, clientKey, meta, base);
+    // A stored endpoint that is not a string is treated as absent, so the configured one, which
+    // `fallbackRevocation` checks against the token's issuer, is used instead of a URL stringified
+    // from whatever the store held.
+    const endpoint = storedText(meta.revocationUrl) ?? fallbackRevocation(auth, clientKey, meta, base);
     if (!endpoint) continue;
-    const accessToken = profile.credentials?.[clientKey];
+    // Both tokens are checked like every other stored field: this request is where they go out.
+    const accessToken = storedText(profile.credentials?.[clientKey]);
+    const refreshToken = storedText(meta.refreshToken);
     // Refresh token first: on most servers revoking it ends the whole grant, access tokens included,
     // so it is the one that matters if only one call gets through.
     const tokens = [
-      ...(meta.refreshToken ? [{ token: meta.refreshToken, hint: 'refresh_token' as const }] : []),
+      ...(refreshToken ? [{ token: refreshToken, hint: 'refresh_token' as const }] : []),
       ...(accessToken ? [{ token: accessToken, hint: 'access_token' as const }] : []),
     ];
     if (tokens.length === 0) continue;
@@ -511,7 +741,7 @@ const revokeProfile = async (
     try {
       let refreshRevoked = false;
       for (const { token, hint } of tokens) {
-        await revokeToken(url, token, hint, meta.clientId, refreshRevoked);
+        await revokeToken(url, token, hint, storedText(meta.clientId), refreshRevoked);
         if (hint === 'refresh_token') refreshRevoked = true;
       }
     } catch (error) {
@@ -554,7 +784,7 @@ const fallbackRevocation = (
   );
   // One configured value covers every OAuth method, so any grant that carries it names it.
   const configured = grants.find((method) => method.revocationUrl)?.revocationUrl;
-  const endpoint = revocationEndpoint([configured], meta.refreshUrl ?? meta.tokenUrl, base);
+  const endpoint = revocationEndpoint([configured], storedTokenEndpoint(meta), base);
   if (!endpoint) return undefined;
   // OpenID Connect and device sign-in from metadata learn their token endpoint at sign-in and saved
   // it as the refresh endpoint, which the check above already covers.
@@ -630,16 +860,18 @@ export const storedCredentials = async (
     // commands that need no credential at all. Skipping it falls back to `login`, as a missing
     // entry does.
     if (!meta || typeof meta !== 'object') continue;
-    // Older generated CLIs stored this as `tokenUrl`; retaining that fallback makes their saved
-    // credentials refreshable after an upgrade while new entries preserve a distinct refresh URL.
-    const refreshUrl = meta.refreshUrl ?? meta.tokenUrl;
-    if (!needsRefresh(meta) || !meta.refreshToken || !refreshUrl) continue;
+    const refreshUrl = canRefresh(meta);
+    if (!needsRefresh(meta) || refreshUrl === undefined || !meta.refreshToken) continue;
     // The target API is read from this CLI's own definition for the key, not from the stored entry,
     // which never held it: it is configuration rather than something a sign-in produced, so the
     // refresh follows the CLI the user is running now. A key belongs to exactly one security scheme
     // (the emitter gives each scheme its own option name), and every OAuth method of that scheme
     // carries the scheme's one value, so the first is as good as any.
     const target = auth.methods.find((method) => method.kind === 'oauth' && method.clientKey === clientKey);
+    // Checked like the endpoint and the token: `writeParams` iterates anything that is not a string,
+    // so a hand-edited number or object here would throw out of every refresh (while `status` still
+    // called the entry refreshable), and an array would send `client_id` once per element.
+    const clientId = storedText(meta.clientId);
     try {
       const token = await exchangeToken(
         refreshUrl,
@@ -647,7 +879,7 @@ export const storedCredentials = async (
         {
           grant_type: 'refresh_token',
           refresh_token: meta.refreshToken,
-          ...(meta.clientId ? { client_id: meta.clientId } : {}),
+          ...(clientId ? { client_id: clientId } : {}),
           ...(target?.kind === 'oauth' ? targetParams(target) : {}),
         },
         SILENT_REFRESH_TIMEOUT_MS,
@@ -658,7 +890,15 @@ export const storedCredentials = async (
       refreshProfile(location, key, {
         credentials: { [clientKey]: token.accessToken },
         oauth: {
-          [clientKey]: oauthMetadata(token, refreshUrl, meta.clientId, meta.refreshToken, meta.revocationUrl),
+          [clientKey]: oauthMetadata(
+            token,
+            refreshUrl,
+            clientId,
+            meta.refreshToken,
+            // Rewritten from the checked value, so a refresh cannot carry a malformed stored endpoint
+            // into the entry it writes back.
+            storedText(meta.revocationUrl),
+          ),
         },
       });
     } catch {

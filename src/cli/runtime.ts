@@ -26,7 +26,16 @@ import { setNoInput } from './prompt';
 import { getPath, transformPathProblem } from './gjson';
 import { encodeToon } from './toon.js';
 import { takeWarnings } from './credentials';
-import { type CliAuthDefinition, UsageError, runLogin, runLogout, storedCredentials } from './login';
+import {
+  type CliAuthDefinition,
+  UsageError,
+  loginHintBaseUrl,
+  runLogin,
+  runLogout,
+  statusReport,
+  statusText,
+  storedCredentials,
+} from './login';
 import { redactUrl } from '../sdk/internal/utils/log';
 
 const LOGIN_COMMAND = 'scalargalaxy login';
@@ -255,7 +264,6 @@ export const createProgram = ({
     .name(binaryName)
     .description(description)
     .version(version, '-v, --version')
-    .showHelpAfterError()
     .option('--base-url <url>', 'Override the base URL for API requests')
     .option('--timeout <ms>', 'Request timeout in milliseconds')
     .option('--max-retries <count>', 'Number of retries for retryable failures')
@@ -281,12 +289,17 @@ export const createProgram = ({
 
   program.hook('preAction', (_program, actionCommand) => {
     const { transform, transformError } = transformPaths(actionCommand);
-    for (const [flag, path] of [
-      ['--transform', transform],
-      ['--transform-error', transformError],
+    for (const [key, flag, path] of [
+      ['transform', '--transform', transform],
+      ['transformError', '--transform-error', transformError],
     ] as const) {
       const problem = path === undefined ? undefined : transformPathProblem(path);
-      if (problem !== undefined) actionCommand.error('error: ' + flag + ': ' + problem, { exitCode: 2 });
+      const typed =
+        actionCommand.getOptionValueSource(key) === 'cli'
+          ? actionCommand.options.find((option) => option.attributeName() === key)?.long
+          : undefined;
+      if (problem !== undefined)
+        actionCommand.error('error: ' + (typed ?? flag) + ': ' + problem, { exitCode: 2 });
     }
   });
   program.hook('preAction', (_program, actionCommand) => {
@@ -314,7 +327,7 @@ export const createProgram = ({
 
   if (completions) addCompletionCommand(program, binaryName, completions);
   addHiddenCompatibilityCommands(program, binaryName, manPages);
-  if (auth) addAuthCommands(program, auth, selection);
+  if (auth) addAuthCommands(program, auth, selection, defaultFormat, clientOptions);
   if (addUpgradeCommands) addUpgradeCommands(program, binaryName, version);
 
   // Everything registered above that `addGeneratedCommand` did not mark is the runtime's own
@@ -322,6 +335,7 @@ export const createProgram = ({
   // the hidden `context` command never shadows a name the commands above claimed.
   markUnmarkedCommands(program, 'builtin');
   addContextCommand(program, usageExitCode, agentGuide);
+  applyUsageExitCode(program);
   acceptNoInput(program);
 
   return program;
@@ -436,6 +450,11 @@ type CommandExit = { _exit(exitCode: number, code: string, message: string): nev
 // passes through here, so `--format-error pretty` renders a usage error the way it renders a
 // failed request. Every other format hands the report to the `outputError` the command already
 // had — Commander's own, or one that extension code set through `cli.program` — so that keeps working.
+//
+// The report is followed by one line naming the command's `--help` (`usageHelpHint`) rather than
+// the whole help, which Commander's `showHelpAfterError` would print: the error is the line a
+// reader needs, and a page of options after it pushes that line off the screen. The line is
+// written whatever the format and whoever handles the report, the way the help was.
 const usageExitCode = (command: Command): Command => {
   const current = command.configureOutput().outputError;
   // A command can come through here twice (extension code's tree walk repeats the runtime's own), and
@@ -443,16 +462,37 @@ const usageExitCode = (command: Command): Command => {
   // ours; the one it wraps is used instead, or every report would be rewritten twice.
   const wrapped =
     current && WRAPPED_OUTPUT_ERRORS.has(current) ? WRAPPED_OUTPUT_ERRORS.get(current) : current;
-  /** Writes the report as `pretty` error text under that format, and through the wrapped handler otherwise. */
+  /**
+   * Writes the report as `pretty` error text under that format, and through the wrapped handler
+   * otherwise, then the line pointing at the command's `--help`.
+   */
   const outputError = (text: string, write: (text: string) => void): void => {
     if (errorFormatOf(command) === 'pretty') write(usageErrorText(text));
     else if (wrapped) wrapped(text, write);
     else write(text);
+    write(usageHelpHint(command));
   };
   WRAPPED_OUTPUT_ERRORS.set(outputError, wrapped);
   return command
     .exitOverride((error) => process.exit(error.exitCode === 0 ? 0 : 2))
     .configureOutput({ outputError });
+};
+
+/**
+ * The line after a usage error: `Run '<binary> <command path> --help' for usage.`, naming the command
+ * that failed to parse, so the help it points at is the help for what was typed.
+ */
+const usageHelpHint = (command: Command): string =>
+  "Run '" + [rootCommand(command).name(), ...commandPathOf(command)].join(' ') + " --help' for usage.\n";
+
+/**
+ * Applies `usageExitCode` to `command` and every command under it. A child made with `.command()`
+ * copies its parent's exit override, but shares the parent's output settings object, whose
+ * `outputError` is bound to the parent: its usage report would name the parent's `--help`.
+ */
+const applyUsageExitCode = (command: Command): void => {
+  usageExitCode(command);
+  for (const child of command.commands) applyUsageExitCode(child);
 };
 
 /** A Commander `outputError` handler. */
@@ -865,7 +905,11 @@ const resolveEnvironment = (
     // conflicts with nothing, and the variable form below already treats it that way.
     if (options.baseUrl?.trim()) {
       command.error(
-        'error: --environment cannot be combined with --base-url, which already names the URL to call',
+        'error: ' +
+          typedFlag(command, '--environment') +
+          ' cannot be combined with ' +
+          typedFlag(command, '--base-url') +
+          ', which already names the URL to call',
         { exitCode: 2 },
       );
     }
@@ -881,32 +925,40 @@ const resolveEnvironment = (
         environmentEnv +
         ' and ' +
         baseUrlEnv +
-        ' are both set, and each names where requests go. Unset one, or pass --environment or --base-url to choose.',
+        ' are both set, and each names where requests go. Unset one, or pass ' +
+        flagOn(command, '--environment') +
+        ' or ' +
+        flagOn(command, '--base-url') +
+        ' to choose.',
       { exitCode: 2 },
     );
   }
   return selected;
 };
 
-// `login`/`logout` sit at the top level unless the API already claims one of those names, in
-// which case they fall back under an `auth` parent. That parent is created here rather than
-// from the command table, so it needs its own description or `--help` lists a bare `auth`,
-// which is the very thing the group table exists to prevent. Both paths are described so
-// whichever one creates the group first carries it.
-const authGroups = (auth: CliAuthDefinition): readonly CliCommandGroup[] => [
-  { commandPath: auth.loginPath.slice(0, -1), description: 'Sign in and out' },
-  { commandPath: auth.logoutPath.slice(0, -1), description: 'Sign in and out' },
-];
+// `login`, `logout` and `status` sit at the top level, or under the group the config names,
+// unless the API already claims those names (see `commandPaths` in the emitter). A group is
+// created here rather than from the command table, so it needs its own description or `--help`
+// lists a bare `auth`, which is the very thing the group table exists to prevent. Every path is
+// described so whichever one creates the group first carries it. Extension code that adds a
+// command under the same group reaches it through `ensureCommandPath` too, which finds this
+// group by name, so the two share it rather than registering a second group of that name.
+const authGroups = (auth: CliAuthDefinition): readonly CliCommandGroup[] =>
+  [auth.loginPath, auth.logoutPath, auth.statusPath].map((path) => ({
+    commandPath: path.slice(0, -1),
+    description: 'Sign in and out, and show the saved sign-in',
+  }));
 
 const addAuthCommands = (
   program: Command,
   auth: CliAuthDefinition,
   selection: EnvironmentSelection,
+  defaultFormat: OutputFormat,
+  clientOptions: readonly CliClientOptionDefinition[],
 ): void => {
   const flows = auth.methods.map((method) => method.name).join(', ');
   const login = usageExitCode(new Command(auth.loginPath.at(-1) ?? 'login'))
     .description('Sign in and save credentials for later commands')
-    .showHelpAfterError()
     .option('--base-url <url>', 'Sign in against this base URL instead of the default')
     .option('--flow <name>', 'Sign-in flow to use: ' + flows)
     .addOption(noInputOption())
@@ -928,7 +980,6 @@ const addAuthCommands = (
 
   const logout = usageExitCode(new Command(auth.logoutPath.at(-1) ?? 'logout'))
     .description('Forget saved credentials')
-    .showHelpAfterError()
     .option('--base-url <url>', 'Forget the credentials saved for this base URL (not with --all)')
     .option('--all', 'Forget every saved credential, for every base URL')
     .action(async (_options: unknown, command: Command) => {
@@ -956,17 +1007,58 @@ const addAuthCommands = (
     });
   addEnvironmentOption(logout, selection);
   ensureCommandPath(program, auth.logoutPath.slice(0, -1), authGroups(auth)).addCommand(logout);
+
+  const flagNames = Object.fromEntries(clientOptions.map((option) => [option.clientKey, option.name]));
+  const status: Command = usageExitCode(new Command(auth.statusPath.at(-1) ?? 'status'))
+    .description('Show whether a credential is saved for the API, and until when')
+    .showHelpAfterError()
+    .option('--base-url <url>', 'Show the credentials saved for this base URL instead of the default')
+    .option(
+      '--format <format>',
+      'Output format: auto, json, jsonl, pretty, raw, toon, yaml',
+      (value: string) => formatOption(status, '--format', value),
+    )
+    .action(async (_options: unknown, command: Command) => {
+      const options = command.optsWithGlobals<GlobalOptions>();
+      const environment = resolveEnvironment(options, command, selection);
+      const requested = command.opts<{ format?: string }>().format ?? program.opts<GlobalOptions>().format;
+      await runAuthCommand(command, async () => {
+        const report = statusReport(
+          auth,
+          credentialBaseUrl(auth, options.baseUrl, environment),
+          environment,
+          flagNames,
+        );
+        if (requested === undefined || requested === 'auto' || requested === 'pretty') {
+          const baseUrlFlag = options.baseUrl?.trim();
+          const hintUrl = baseUrlFlag ? loginHintBaseUrl(baseUrlFlag) : undefined;
+          const hint = baseUrlFlag
+            ? LOGIN_COMMAND + ' --base-url ' + (hintUrl === undefined ? '<url>' : shellQuote(hintUrl))
+            : loginCommandFor(environment);
+          return statusText(auth, report, hint);
+        }
+        await writeOutput(report, { format: normalizeFormat(requested, defaultFormat), title: 'status' });
+        return undefined;
+      });
+    });
+  addEnvironmentOption(status, selection);
+  ensureCommandPath(program, auth.statusPath.slice(0, -1), authGroups(auth)).addCommand(status);
 };
 
-// Lets `login` and `logout` take `--environment` after the verb, as every request command does.
+// Lets `login`, `logout` and `status` take `--environment` after the verb, as every request command does.
 const addEnvironmentOption = (command: Command, selection: EnvironmentSelection): void => {
   if (selection.environments.length > 0)
     command.option('--environment <name>', environmentFlagDescription(selection));
 };
 
-const runAuthCommand = async (command: Command, run: () => string | Promise<string>): Promise<void> => {
+const runAuthCommand = async (
+  command: Command,
+  run: () => string | undefined | Promise<string | undefined>,
+): Promise<void> => {
   try {
-    processStdout.write((await run()) + '\n');
+    // `undefined` is a command that wrote its own output, as `status` does in a structured format.
+    const line = await run();
+    if (line !== undefined) processStdout.write(line + '\n');
   } catch (error) {
     writeErrorMessage(command, error instanceof Error ? error.message : String(error));
     process.exitCode = error instanceof UsageError ? 2 : 10;
@@ -1034,6 +1126,19 @@ const clientOptionDescription = (option: CliClientOptionDefinition): string => {
   return parts.join(' ');
 };
 
+// The spelling `command` gives the flag spelled `flag` on every other command. A custom command whose
+// own option took a global flag's name moves the global to a fallback spelling (`--client-bearer-auth`)
+// that stores its value under the same key, so the option is found by that key, not by its spelling.
+const flagOn = (command: Command | undefined, flag: string): string => {
+  const key = new Option(flag).attributeName();
+  return command?.options.find((option) => option.attributeName() === key)?.long ?? flag;
+};
+
+// The spelling of `flag` its value was typed with: `command`'s when the command itself was given it,
+// and the usual one when it was typed before the command word, where the program parsed it.
+const typedFlag = (command: Command, flag: string): string =>
+  command.getOptionValueSource(new Option(flag).attributeName()) === 'cli' ? flagOn(command, flag) : flag;
+
 // Constructs the embedded client, restating its credential guard in command-line terms.
 //
 // The SDK's own guard is worded for a library caller — "instantiate the X client with an apiKey
@@ -1047,6 +1152,7 @@ const buildClient = (
   options: Record<string, unknown>,
   clientOptions: readonly CliClientOptionDefinition[],
   environment: string | undefined,
+  command?: Command,
 ): Record<string, unknown> => {
   try {
     return new SDK(options) as Record<string, unknown>;
@@ -1057,8 +1163,8 @@ const buildClient = (
     throw new Error(
       'Missing credential: run `' +
         loginCommandFor(environment) +
-        '`, pass --' +
-        missing.name +
+        '`, pass ' +
+        flagOn(command, '--' + missing.name) +
         ' <value>' +
         (missing.env ? ' or set the ' + missing.env + ' environment variable' : '') +
         '.',
@@ -1079,7 +1185,6 @@ const addGeneratedCommand = (
   const commandName = definition.commandPath.at(-1) ?? definition.methodName;
   const command: Command = usageExitCode(new Command(commandName))
     .description(definition.summary ?? definition.description ?? '')
-    .showHelpAfterError()
     .option('--base-url <url>', 'Override the base URL for API requests')
     .option('--timeout <ms>', 'Request timeout in milliseconds')
     .option('--max-retries <count>', 'Number of retries for retryable failures')
@@ -1222,9 +1327,7 @@ const ensureCommandPath = (
       parent = existing;
       continue;
     }
-    const next = forwardGlobalOptions(
-      helpOnBareInvocation(usageExitCode(new Command(part))),
-    ).showHelpAfterError();
+    const next = forwardGlobalOptions(helpOnBareInvocation(usageExitCode(new Command(part))));
     // A flag typed between a group and its subcommand is parsed by the group, so it takes `--no-input`.
     // Positional options, which `addCommand` does not copy from the program, keep the group to what
     // comes before its subcommand: otherwise it would also take a `--no-input` typed after it, which
@@ -1314,6 +1417,36 @@ const forwardedGlobalArgs = (group: Command, args: readonly string[]): string[] 
     const name = equals > 2 ? word.slice(0, equals) : word;
     return options.find((option) => option.long === name || option.short === name);
   };
+  /**
+   * The option among `options` that holds what the global `word` names: the one Commander stores under
+   * the global's key, else the one spelled the same. They differ on a custom command whose own option
+   * took the global's name, where the global answers to a fallback spelling (`--output-format`). Matched
+   * by key only when the negation matches too: a command's own `--no-debug` shares `--debug`'s key but
+   * means the opposite, so a `--debug` typed before it must not be respelled into it.
+   */
+  const counterpart = (
+    options: readonly Command['options'][number][],
+    word: string,
+  ): Command['options'][number] | undefined => {
+    const global = named(globals, word);
+    const key = global?.attributeName();
+    return (
+      (key === undefined
+        ? undefined
+        : options.find((option) => option.attributeName() === key && option.negate === global?.negate)) ??
+      named(options, word)
+    );
+  };
+  /** `words` (a flag and the value it took) spelled as `command` spells the global they name. */
+  const respelled = (command: Command, words: readonly string[]): readonly string[] => {
+    const [flag = '', ...rest] = words;
+    const equals = flag.startsWith('--') ? flag.indexOf('=') : -1;
+    const name = equals > 2 ? flag.slice(0, equals) : flag;
+    const option = counterpart(command.options, flag);
+    if (option === undefined || option.long === name || option.short === name) return words;
+    const spelling = option.long ?? option.short ?? name;
+    return [equals > 2 ? spelling + flag.slice(equals) : spelling, ...rest];
+  };
   /** The subcommand `word` names, if it names one. */
   const childNamed = (word: string, scope: Command = group): Command | undefined =>
     word.startsWith('-')
@@ -1342,11 +1475,15 @@ const forwardedGlobalArgs = (group: Command, args: readonly string[]): string[] 
     if (child) {
       // A child group passes the flags on in turn; a command takes only those it declares.
       const forwarded = flags.filter(
-        ({ flag }) => child.commands.length > 0 || named(child.options, flag) !== undefined,
+        ({ flag }) => child.commands.length > 0 || counterpart(child.options, flag) !== undefined,
       );
       if (forwarded.length === 0) return [...args];
       const left = flags.filter((entry) => !forwarded.includes(entry)).flatMap(({ words }) => words);
-      return [...kept, ...left, arg, ...forwarded.flatMap(({ words }) => words), ...args.slice(index + 1)];
+      // A command takes each in its own spelling of the global; a group passes them on as typed.
+      const moved = forwarded.flatMap(({ words }) =>
+        child.commands.length > 0 ? words : respelled(child, words),
+      );
+      return [...kept, ...left, arg, ...moved, ...args.slice(index + 1)];
     }
     const global =
       arg.startsWith('-') && named(group.options, arg) === undefined ? named(globals, arg) : undefined;
@@ -1356,7 +1493,7 @@ const forwardedGlobalArgs = (group: Command, args: readonly string[]): string[] 
     }
     // A value-taking flag spelled without `=` takes the next word with it, by the parsing command's rule.
     const target = leafNamed(args.slice(index + 1));
-    const parser = (target === undefined ? undefined : named(target.options, arg)) ?? global;
+    const parser = (target === undefined ? undefined : counterpart(target.options, arg)) ?? global;
     const next = args[index + 1];
     const takesNext =
       !arg.includes('=') &&
@@ -1462,6 +1599,7 @@ const runGeneratedCommand = async (
       ),
       clientOptions,
       environment,
+      command,
     );
     const method = sdkMethod(client, definition);
     const result = method(...call.args);
@@ -1537,7 +1675,10 @@ const sdkClientOptions = async (
     // A credential is exactly the kind of value that belongs in a file rather than in shell
     // history, so a client option reads `@path` like any other flag. It never reaches the
     // structured decoding below it: an SDK client option is always a scalar.
-    forwarded[option.sdkKey] = typeof value === 'string' ? clientOptionValue(value, option) : value;
+    forwarded[option.sdkKey] =
+      typeof value === 'string'
+        ? clientOptionValue(value, option, clientOptionLabel(command, option, commandValue))
+        : value;
   }
   const typed = new Set(Object.keys(forwarded));
   await applyStoredCredentials(
@@ -2282,6 +2423,17 @@ let stdinReservedBy: string | undefined;
 // client option reading standard input again is handed these bytes rather than refused.
 let stdinReaderBytes: Buffer | undefined;
 
+/**
+ * The flag a client option's value was typed with, for its errors: the command's spelling when the
+ * command was given it (`--client-api-key` on a custom command whose own option took `--api-key`),
+ * else the usual one, typed before the command word.
+ */
+const clientOptionLabel = (
+  command: Command,
+  option: CliClientOptionDefinition,
+  commandValue: unknown,
+): string => (commandValue === undefined ? '--' + option.name : flagOn(command, '--' + option.name));
+
 /** Reserves standard input for the first client option whose value is a stdin file argument. */
 const reserveStdinForClientOptions = (
   options: GlobalOptions,
@@ -2294,9 +2446,10 @@ const reserveStdinForClientOptions = (
   const commandOptions = command.opts<Record<string, unknown>>();
   for (const option of clientOptions) {
     // The same precedence `sdkClientOptions` uses: the spelling after the command path wins.
-    const value = commandOptions[option.optionKey] ?? rootOptions[option.optionKey];
+    const commandValue = commandOptions[option.optionKey];
+    const value = commandValue ?? rootOptions[option.optionKey];
     if (typeof value === 'string' && namesStdin(value)) {
-      stdinReservedBy = '--' + option.name;
+      stdinReservedBy = clientOptionLabel(command, option, commandValue);
       return;
     }
   }
@@ -2445,16 +2598,15 @@ const expandFileArgs = (value: unknown, label: string, regularOnly = false): unk
 // the flag a file-argument failure came from, since a path names no flag on its own.
 // A failing client option cannot name the path it tried to open when the option carries a
 // credential: the likeliest reason `@sk-live-...` names no file is that it *is* the key, and the
-// message reaches stderr and every CI log capturing it.
-const clientOptionValue = (value: string, option: CliClientOptionDefinition): unknown => {
+// message reaches stderr and every CI log capturing it. `flag` is the option as the command spells
+// it, which is its fallback (`--client-api-key`) on a custom command whose own option took its name.
+const clientOptionValue = (value: string, option: CliClientOptionDefinition, flag: string): unknown => {
   try {
-    return flagValue(value, '--' + option.name, !option.auth).text;
+    return flagValue(value, flag, !option.auth).text;
   } catch (error) {
     if (!option.auth || error instanceof FlagValueError) throw error;
     throw new Error(
-      '--' +
-        option.name +
-        ': could not read the file it names. Write \\@ to send a literal value beginning with @.',
+      flag + ': could not read the file it names. Write \\@ to send a literal value beginning with @.',
     );
   }
 };
@@ -3350,8 +3502,9 @@ const writeError = async (
   SDK: CreateProgramOptions['SDK'],
   environment: string | undefined,
   shown?: ErrorText,
+  command?: Command,
 ): Promise<void> => {
-  const body = transformValue(errorBody(error, clientOptions, SDK, environment), options.transform);
+  const body = transformValue(errorBody(error, clientOptions, SDK, environment, command), options.transform);
   // An error body is the server's text too, so a terminal gets it cleaned like any other output.
   const tty = Boolean(process.stderr.isTTY);
   if (options.rawOutput && typeof body === 'string') {
@@ -3398,10 +3551,11 @@ const errorBody = (
   clientOptions: readonly CliClientOptionDefinition[],
   SDK: CreateProgramOptions['SDK'],
   environment: string | undefined,
+  command?: Command,
 ): Record<string, unknown> => {
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
-    const hint = errorHint(record, clientOptions, environment);
+    const hint = errorHint(record, clientOptions, environment, command);
     return {
       name: record.name,
       // Stable class identifier so a caller can branch on the kind of failure without parsing prose.
@@ -3512,9 +3666,10 @@ const errorHint = (
   error: Record<string, unknown>,
   clientOptions: readonly CliClientOptionDefinition[],
   environment: string | undefined,
+  command?: Command,
 ): string | undefined => {
   const status = error.status;
-  if (status === 401) return authHint(clientOptions, environment);
+  if (status === 401) return authHint(clientOptions, environment, command);
   // 403 is a permission failure, not a credential one: the request authenticated fine, so
   // telling the caller to set the auth env var would send it round the same loop again.
   if (status === 403) return 'Access denied. The credential is valid but lacks permission for this resource.';
@@ -3528,10 +3683,11 @@ const errorHint = (
 const authHint = (
   clientOptions: readonly CliClientOptionDefinition[],
   environment: string | undefined,
+  command?: Command,
 ): string | undefined => {
   const authOptions = clientOptions.filter((option) => option.auth);
   if (authOptions.length === 0) return undefined;
-  const flags = authOptions.map((option) => '--' + option.name).join(', ');
+  const flags = authOptions.map((option) => flagOn(command, '--' + option.name)).join(', ');
   const env = authOptions
     .map((option) => option.env)
     .filter((value): value is string => !!value)
