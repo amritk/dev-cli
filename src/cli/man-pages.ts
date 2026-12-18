@@ -5,6 +5,7 @@ export const manPages = [
   'scalargalaxy.1',
   'scalargalaxy-login.1',
   'scalargalaxy-logout.1',
+  'scalargalaxy-status.1',
   'scalargalaxy-planets-list.1',
   'scalargalaxy-planets-create.1',
   'scalargalaxy-planets-retrieve.1',

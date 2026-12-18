@@ -11,9 +11,9 @@ import { Command, type Argument, type Option } from 'commander';
 
 /**
  * Bumped when a field is added, removed or changes meaning, so the generator can refuse JSON it
- * cannot read. 2 added `notes` and `exitCodes`.
+ * cannot read. 2 added `notes` and `exitCodes`; 3 added `through`, `exitCodeRanges` and `renamedGlobals`.
  */
-export const CLI_CONTEXT_VERSION = 2;
+export const CLI_CONTEXT_VERSION = 3;
 
 /** A positional argument of a command. */
 export type ContextArgument = {
@@ -56,12 +56,33 @@ export type ContextSwitches = {
   readonly session?: 'none' | 'read' | 'write';
   /** Exit statuses the command owns, keyed by status, each with what it means. */
   readonly exitCodes?: Readonly<Record<string, string>>;
+  /**
+   * Runs of statuses the command owns (`.exitCodeRange()`), both ends included, in order. The
+   * statuses the CLI reports itself (2, 10 to 15) keep their meaning inside a range.
+   */
+  readonly exitCodeRanges?: readonly ContextExitCodeRange[];
+  /**
+   * Global flags the command's own options took the name of: `flag` is the spelling its own option
+   * has, `fallback` the one the global answers to on this command instead. A short flag has none: it
+   * is dropped for the global.
+   */
+  readonly renamedGlobals?: readonly ContextRenamedGlobal[];
   readonly examples?: readonly string[];
   /** Whether the command took over the generated command at the same path. */
   readonly replaces?: boolean;
   /** Whether the command takes the argv after `--` as it is. */
   readonly passthrough?: boolean;
 };
+
+/** A run of statuses a custom command owns, both ends included. */
+export type ContextExitCodeRange = {
+  readonly from: number;
+  readonly to: number;
+  readonly description: string;
+};
+
+/** A global flag a custom command's own option displaced, and where it went. */
+export type ContextRenamedGlobal = { readonly flag: string; readonly fallback?: string };
 
 /** A command and its subcommands. */
 export type ContextCommand = {
@@ -98,6 +119,11 @@ export type ContextNotes = {
 /** One exit status the CLI can end with. */
 export type ContextExitCode = {
   readonly status: number;
+  /**
+   * The last status of a range a command owns, which `status` starts: one entry for the run, rendered
+   * `status–through`. The statuses the CLI reports itself inside it keep their own entries.
+   */
+  readonly through?: number;
   /** The error body's stable `code` for this status, when the runtime classified the failure. */
   readonly code?: string;
   readonly description: string;
@@ -121,7 +147,8 @@ export type CliContext = {
   readonly notes: ContextNotes;
   /**
    * The statuses the runtime classifies and every status a command owns (declared with
-   * `.exitCode()`, or the signal statuses of a `.longRunning()` command), in numeric order; the
+   * `.exitCode()`, a range declared with `.exitCodeRange()` as one entry, or the signal statuses of a
+   * `.longRunning()` command), in numeric order; the
    * runtime's own first. A declined or interrupted confirm prompt (1, 130) is not listed.
    */
   readonly exitCodes: readonly ContextExitCode[];
@@ -264,7 +291,7 @@ export const buildCliContext = (program: Command, guide: ContextAgentGuide): Cli
 
 /**
  * The statuses custom commands own, each naming its command, in tree order: those declared with
- * `.exitCode()`, and the signal statuses a `.longRunning()` command exits with when it is stopped
+ * `.exitCode()`, each range declared with `.exitCodeRange()` as one entry, and the signal statuses a `.longRunning()` command exits with when it is stopped
  * (`#cli` maps SIGINT and SIGTERM to them). Read off the tree rather than compiled in, since custom
  * code registers them when it loads. Two commands may give one status different meanings, so each
  * keeps its own entry; `buildCliContext` sorts them all by status.
@@ -274,6 +301,12 @@ const declaredExitCodes = (commands: readonly ContextCommand[]): readonly Contex
     ...Object.entries(command.switches?.exitCodes ?? {}).map(([status, description]) => ({
       status: Number(status),
       description,
+      command: command.command,
+    })),
+    ...(command.switches?.exitCodeRanges ?? []).map((range) => ({
+      status: range.from,
+      through: range.to,
+      description: range.description,
       command: command.command,
     })),
     ...(command.switches?.longRunning ? SIGNAL_EXIT_CODES : []).map((entry) => ({

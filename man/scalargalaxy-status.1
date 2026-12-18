@@ -1,0 +1,46 @@
+.\" File generated from our OpenAPI spec by Scalar. Do not edit.
+.TH "SCALARGALAXY\-STATUS" "1" "" "scalargalaxy" "Scalar Galaxy Manual"
+.SH "NAME"
+scalargalaxy\-status \- show the saved sign\-in
+.SH "SYNOPSIS"
+.B scalargalaxy status
+[\fB\-\-base\-url\fR \fIurl\fR] [\fB\-\-format\fR \fIformat\fR] [\fB\-\-environment\fR \fIname\fR]
+.SH "DESCRIPTION"
+Reports whether scalargalaxy login saved a credential for the base URL a command would call, which credentials it saved, where they are kept and, for an OAuth sign\-in, when the access token expires and whether it is refreshed automatically. It also names any credential environment variable that is set, since a command reads that before a saved credential. It only reads the credential store: it never prompts, refreshes a token or sends a request, and it never prints a credential.
+.PP
+It exits 0 whether or not a credential is saved; with \-\-format json, read the signedIn field.
+.SH "OPTIONS"
+.TP
+\fB\-\-base\-url\fR \fIurl\fR
+Show the credentials saved for this base URL instead of the default.
+.TP
+\fB\-\-format\fR \fIformat\fR
+Output format: auto, json, jsonl, pretty, raw, toon or yaml. auto and pretty print sentences for a person; the others print the report as data.
+.TP
+\fB\-\-environment\fR \fIname\fR
+Show the credentials saved for the named environment instead of the default. One of: production, responds_with_your_request_data. Falls back to SCALAR_BW0GP_ENVIRONMENT. Cannot be combined with \-\-base\-url.
+.TP
+\fB\-\-no\-input\fR
+Never prompt; a command that would ask fails instead.
+.SH "EXAMPLES"
+.PP
+.RS 4
+.nf
+scalargalaxy status
+scalargalaxy status \-\-format json
+.fi
+.RE
+.SH "EXIT STATUS"
+.TP
+\fB0\fR
+The command completed successfully.
+.TP
+\fB2\fR
+The command was invoked incorrectly (missing or invalid arguments).
+.TP
+\fB10\fR
+The credential store could not be read. The message on standard error says why.
+.SH "SEE ALSO"
+.BR scalargalaxy (1),
+.BR scalargalaxy\-login (1),
+.BR scalargalaxy\-logout (1)

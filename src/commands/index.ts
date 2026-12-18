@@ -1001,7 +1001,9 @@ const environments = [
 const auth = {
   loginPath: ['login'],
   logoutPath: ['logout'],
+  statusPath: ['status'],
   loginCommand: 'scalargalaxy login',
+  statusCommand: 'scalargalaxy status',
   storeName: 'scalargalaxy',
   storeEnv: 'SCALAR_BW0GP_CREDENTIALS_FILE',
   baseUrlEnv: 'SCALAR_BW0GP_BASE_URL',
@@ -1107,7 +1109,7 @@ const agentGuide = {
     nonInteractive:
       'Endpoint commands never prompt, so they are safe to run non-interactively. Pass --no-input to never prompt: a command that would ask fails instead, the same as it does without a terminal. scalargalaxy login prompts by design: see authentication.',
     authentication:
-      'Pass credentials as flags on any command: --bearer-auth (or BEARER_AUTH), --basic-auth-username (or BASIC_AUTH_USERNAME), --basic-auth-password (or BASIC_AUTH_PASSWORD), --api-key-header (or API_KEY_HEADER), --api-key-query (or API_KEY_QUERY), --api-key-cookie (or API_KEY_COOKIE), --o-auth2 (or O_AUTH2), --open-id-connect (or OPEN_ID_CONNECT). A credential that names an environment variable is read from it when its flag is not passed. A credential passed with a flag, or set in the environment, still takes precedence over a saved one. Do not run scalargalaxy login from a script or an agent: a flow that reads a credential refuses a non-terminal stdin outright, and a browser or device flow waits for a person to finish signing in elsewhere before it gives up. Set the credential through its environment variable or flag instead.',
+      'Pass credentials as flags on any command: --bearer-auth (or BEARER_AUTH), --basic-auth-username (or BASIC_AUTH_USERNAME), --basic-auth-password (or BASIC_AUTH_PASSWORD), --api-key-header (or API_KEY_HEADER), --api-key-query (or API_KEY_QUERY), --api-key-cookie (or API_KEY_COOKIE), --o-auth2 (or O_AUTH2), --open-id-connect (or OPEN_ID_CONNECT). A credential that names an environment variable is read from it when its flag is not passed. A credential passed with a flag, or set in the environment, still takes precedence over a saved one. Do not run scalargalaxy login from a script or an agent: a flow that reads a credential refuses a non-terminal stdin outright, and a browser or device flow waits for a person to finish signing in elsewhere before it gives up. Set the credential through its environment variable or flag instead. scalargalaxy status --format json reports whether a credential is already saved (its signedIn field) without prompting, refreshing or sending a request.',
     errors:
       "Failed requests print a structured error to standard error and exit with a status that identifies the failure class. It is written in the format --format-error names (auto when the flag is not passed); pass --format-error json to read it as one JSON document. The error body carries the API's own message plus a stable code, the HTTP status, the requestId, and — where one applies — an actionable hint. When the API answered with a JSON error payload, its parsed form is under body, so structured details such as an API-specific error code or field errors can be read without parsing message. Branch on the exit status rather than on stderr text: 0 success, 1 error, 2 usage, 10 auth-failed, 11 not-found, 12 rate-limited, 13 client-error, 14 server-error, 15 connection-error. A failed request repeats its class on stderr as a stable code, with a hint when there is a concrete next step; exit 2 is a plain message with no structured body, because the command never ran. exitCodes lists every status the runtime classifies, with its code, and every status a command owns, naming that command.",
   },
@@ -1163,7 +1165,7 @@ export const getProgram = (): Command =>
   createProgram({
     SDK,
     binaryName: 'scalargalaxy',
-    version: '0.5.0-beta.1', // x-release-please-version
+    version: '0.5.0-beta.2', // x-release-please-version
     description: 'CLI for Scalar Galaxy',
     defaultFormat: 'auto',
     defaultErrorFormat: 'auto',
@@ -1183,4 +1185,4 @@ export const getProgram = (): Command =>
 
 /** Runs the daily update check. Called by `run()` only, so building the program makes no request. */
 export const checkForUpdates = (argv: readonly string[]): void =>
-  notifyIfOutdated('scalargalaxy', '0.5.0-beta.1', argv); // x-release-please-version
+  notifyIfOutdated('scalargalaxy', '0.5.0-beta.2', argv); // x-release-please-version
